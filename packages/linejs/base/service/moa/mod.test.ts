@@ -284,3 +284,54 @@ for (const download of [false, true]) {
 		);
 	});
 }
+
+Deno.test("Moa downloadPhoto honors caller AbortSignal before and during fetch", async () => {
+	let notifyInFlight: (() => void) | null = null;
+	const inFlight = new Promise<void>((resolve) => {
+		notifyInFlight = resolve;
+	});
+	const { base, requests, approvals } = setup((request) => {
+		notifyInFlight?.();
+		return new Promise((_resolve, reject) => {
+			if (request.signal.aborted) {
+				reject(request.signal.reason);
+			} else {
+				request.signal.addEventListener(
+					"abort",
+					() => reject(request.signal.reason),
+					{ once: true },
+				);
+			}
+		});
+	});
+
+	const pre = new AbortController();
+	pre.abort(new DOMException("Pre-aborted", "AbortError"));
+	await assertRejects(
+		() =>
+			base.moa.downloadPhoto({
+				chatId: "c-chat",
+				albumId: 1,
+				oid: "photo",
+				signal: pre.signal,
+			}),
+		DOMException,
+		"Pre-aborted",
+	);
+	assertEquals(approvals(), 0);
+	assertEquals(requests.length, 0);
+
+	const mid = new AbortController();
+	const pending = base.moa.downloadPhoto({
+		chatId: "c-chat",
+		albumId: 1,
+		oid: "photo",
+		signal: mid.signal,
+	});
+	await inFlight;
+	mid.abort(new DOMException("Cancelled", "AbortError"));
+	await assertRejects(() => pending, DOMException, "Cancelled");
+	assertEquals(approvals(), 1);
+	assertEquals(requests.length, 1);
+	assertEquals(requests[0].signal.aborted, true);
+});

@@ -279,13 +279,16 @@ export class MoaService {
 		albumId: string | number;
 		oid: string;
 		prefix?: "album/a" | "album/v";
+		signal?: AbortSignal;
 	}): Promise<Uint8Array> {
 		const prefix = options.prefix ?? "album/a";
 		if (prefix !== "album/a" && prefix !== "album/v") {
 			throw new InternalError("MoaError", "unsupported album resource prefix");
 		}
 		const oid = encodePathId(options.oid);
+		options.signal?.throwIfAborted();
 		const token = await this.getAlbumChannelToken();
+		options.signal?.throwIfAborted();
 		const headers: Record<string, string> = {
 			...this.client.request.getHeader("GET"),
 			"X-Line-ChannelToken": token,
@@ -293,11 +296,15 @@ export class MoaService {
 			"X-Line-Mid": options.chatId,
 		};
 		const url = `https://${this.client.endpoint}/oa/r/${prefix}/${oid}`;
+		const timeoutSignal = AbortSignal.timeout(this.client.config.timeout);
+		const signal = options.signal
+			? AbortSignal.any([timeoutSignal, options.signal])
+			: timeoutSignal;
 		const res = await this.client.fetch(url, {
 			method: "POST",
 			headers,
 			body: new Uint8Array(),
-			signal: AbortSignal.timeout(this.client.config.timeout),
+			signal,
 		});
 		if (!res.ok) {
 			throw new InternalError(
@@ -306,7 +313,9 @@ export class MoaService {
 				{ status: res.status },
 			);
 		}
-		return new Uint8Array(await res.arrayBuffer());
+		const bytes = new Uint8Array(await res.arrayBuffer());
+		options.signal?.throwIfAborted();
+		return bytes;
 	}
 }
 

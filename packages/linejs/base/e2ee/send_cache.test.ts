@@ -1,0 +1,281 @@
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { Buffer } from "node:buffer";
+import nacl from "tweetnacl";
+import { InternalError } from "../core/utils/error.ts";
+import { TalkService } from "../service/talk/mod.ts";
+import { E2EE } from "./mod.ts";
+
+/**
+ * Sends used to go plaintext first and, once LINE refused, negotiate the
+ * peer's key and send again: every message to a Letter Sealing chat put its
+ * text on the wire unencrypted and cost three requests. The LINE app keeps a
+ * per-peer record and only refreshes it when a send fails with an E2EE code.
+ */
+
+const SECRET = "plain-sentinel-text";
+
+type Reply = "ok" | string;
+
+function makeLine(options: {
+	specVersion?: number;
+	sendReplies?: Reply[];
+} = {}) {
+	const store = new Map<string, string>();
+	const self = nacl.box.keyPair();
+	store.set(
+		"e2eeKeys:u-self",
+		JSON.stringify({
+			keyId: 5,
+			privKey: Buffer.from(self.secretKey).toString("base64"),
+			pubKey: Buffer.from(self.publicKey).toString("base64"),
+		}),
+	);
+	const peerKeyIds = new Map<string, number>();
+	const rpc: string[] = [];
+	const sends: { plaintext: boolean; encrypted: boolean }[] = [];
+	const replies = [...(options.sendReplies ?? [])];
+	const base: Record<string, unknown> = {
+		profile: { mid: "u-self" },
+		storage: {
+			get: (k: string) => Promise.resolve(store.get(k) ?? null),
+			set: (k: string, v: string) => {
+				store.set(k, v);
+				return Promise.resolve();
+			},
+			delete: (k: string) => {
+				store.delete(k);
+				return Promise.resolve();
+			},
+		},
+		talk: {
+			negotiateE2EEPublicKey({ mid }: { mid: string }) {
+				rpc.push("negotiateE2EEPublicKey");
+				const keyId = peerKeyIds.get(mid) ?? 1;
+				return Promise.resolve({
+					specVersion: options.specVersion ?? 2,
+					allowedTypes: [],
+					publicKey: {
+						keyId,
+						keyData: Buffer.from(nacl.box.keyPair().publicKey),
+					},
+				});
+			},
+			getLastE2EEGroupSharedKey() {
+				rpc.push("getLastE2EEGroupSharedKey");
+				return Promise.reject(new Error("unexpected group key RPC"));
+			},
+			getLastE2EEPublicKeys() {
+				rpc.push("getLastE2EEPublicKeys");
+				return Promise.reject(new Error("unexpected group key RPC"));
+			},
+		},
+		getToType: (mid: string) =>
+			mid.startsWith("u") ? 0 : mid.startsWith("r") ? 1 : 2,
+		getReqseq: () => Promise.resolve(1),
+		log() {},
+		request: {
+			request(value: unknown, methodName: string) {
+				rpc.push(methodName);
+				const wire = JSON.stringify(value);
+				sends.push({
+					plaintext: wire.includes(SECRET),
+					encrypted: wire.includes("e2eeMark"),
+				});
+				const reply = replies.shift() ?? "ok";
+				if (reply === "ok") return Promise.resolve({ id: "1" });
+				return Promise.reject(
+					new InternalError("RequestError", reply, { code: reply }),
+				);
+			},
+		},
+	};
+	const e2ee = new E2EE(base as never);
+	base.e2ee = e2ee;
+	const talk = new TalkService(base as never);
+	return {
+		store,
+		rpc,
+		sends,
+		e2ee,
+		talk,
+		peerKeyIds,
+		record: (mid: string) => {
+			const raw = store.get(`e2eePeer:${mid}`);
+			return raw === undefined ? undefined : JSON.parse(raw);
+		},
+		send: (to = "u-peer") => talk.sendMessage({ to, text: SECRET }),
+	};
+}
+
+Deno.test("send: a Letter Sealing contact is negotiated once and never sent plaintext", async () => {
+	const line = makeLine();
+	await line.send();
+	await line.send();
+	assertEquals(line.rpc, [
+		"negotiateE2EEPublicKey",
+		"sendMessage",
+		"sendMessage",
+	]);
+	assertEquals(line.sends, [
+		{ plaintext: false, encrypted: true },
+		{ plaintext: false, encrypted: true },
+	]);
+	assertEquals(line.record("u-peer"), {
+		supported: true,
+		keyId: 1,
+		specVersion: 2,
+	});
+});
+
+Deno.test("send: a remembered contact needs no key request at all", async () => {
+	const first = makeLine();
+	await first.send();
+	const line = makeLine();
+	for (const [k, v] of first.store) line.store.set(k, v);
+	await line.send();
+	assertEquals(line.rpc, ["sendMessage"]);
+	assertEquals(line.sends[0], { plaintext: false, encrypted: true });
+});
+
+Deno.test("send: E2EE_UPDATE_RECEIVER_KEY renews the key and sends once more", async () => {
+	const line = makeLine({ sendReplies: ["ok", "E2EE_UPDATE_RECEIVER_KEY"] });
+	await line.send();
+	line.peerKeyIds.set("u-peer", 2);
+	await line.send();
+	assertEquals(line.rpc, [
+		"negotiateE2EEPublicKey",
+		"sendMessage",
+		"sendMessage",
+		"negotiateE2EEPublicKey",
+		"sendMessage",
+	]);
+	assert(line.sends.every((s) => s.encrypted && !s.plaintext));
+	assertEquals(line.record("u-peer")?.keyId, 2);
+});
+
+Deno.test("send: a contact without Letter Sealing goes plain and is remembered", async () => {
+	const line = makeLine({ specVersion: -1 });
+	await line.send();
+	await line.send();
+	assertEquals(line.rpc, [
+		"negotiateE2EEPublicKey",
+		"sendMessage",
+		"sendMessage",
+	]);
+	assertEquals(line.sends, [
+		{ plaintext: true, encrypted: false },
+		{ plaintext: true, encrypted: false },
+	]);
+	assertEquals(line.record("u-peer"), { supported: false });
+});
+
+Deno.test("send: E2EE_RETRY_PLAIN on an encrypted send resends plain and remembers it", async () => {
+	const line = makeLine({ sendReplies: ["E2EE_RETRY_PLAIN"] });
+	await line.send();
+	assertEquals(line.sends, [
+		{ plaintext: false, encrypted: true },
+		{ plaintext: true, encrypted: false },
+	]);
+	assertEquals(line.record("u-peer"), { supported: false });
+});
+
+Deno.test("send: a stale plain record is corrected by LINE's refusal", async () => {
+	const line = makeLine({ sendReplies: ["E2EE_RETRY_ENCRYPT"] });
+	line.store.set("e2eePeer:u-peer", JSON.stringify({ supported: false }));
+	await line.send();
+	assertEquals(line.rpc, [
+		"sendMessage",
+		"negotiateE2EEPublicKey",
+		"sendMessage",
+	]);
+	assertEquals(line.sends.map((s) => s.encrypted), [false, true]);
+	assertEquals(line.record("u-peer")?.supported, true);
+});
+
+Deno.test("send: any E2EE refusal of a plain send moves to encrypted", async () => {
+	const line = makeLine({ sendReplies: ["E2EE_RETRY_PLAIN"] });
+	line.store.set("e2eePeer:u-peer", JSON.stringify({ supported: false }));
+	await line.send();
+	assertEquals(line.sends.map((s) => s.encrypted), [false, true]);
+	assertEquals(line.record("u-peer")?.supported, true);
+});
+
+Deno.test("send: plain, then encrypted, then plain again stops instead of bouncing", async () => {
+	const line = makeLine({
+		sendReplies: ["E2EE_RETRY_ENCRYPT", "E2EE_RETRY_PLAIN"],
+	});
+	line.store.set("e2eePeer:u-peer", JSON.stringify({ supported: false }));
+	const error = await assertRejects(() => line.send(), InternalError);
+	assertEquals(error.data.code, "E2EE_RETRY_PLAIN");
+	assertEquals(line.sends.length, 2);
+	assertEquals(line.record("u-peer"), undefined);
+});
+
+Deno.test("send: one message is sent at most three times", async () => {
+	const line = makeLine({
+		sendReplies: [
+			"E2EE_RETRY_ENCRYPT",
+			"E2EE_UPDATE_RECEIVER_KEY",
+			"E2EE_RECEIVER_DISABLED",
+			"ok",
+		],
+	});
+	line.store.set("e2eePeer:u-peer", JSON.stringify({ supported: false }));
+	const error = await assertRejects(() => line.send(), InternalError);
+	assertEquals(error.data.code, "E2EE_RECEIVER_DISABLED");
+	assertEquals(line.sends.length, 3);
+	assertEquals(line.record("u-peer"), undefined);
+});
+
+Deno.test("send: an E2EE code the app does not resend on is not retried and leaves no record", async () => {
+	const line = makeLine({ sendReplies: ["E2EE_UPDATE_SENDER_KEY"] });
+	await assertRejects(() => line.send(), InternalError);
+	assertEquals(line.sends.length, 1);
+	assertEquals(line.record("u-peer"), undefined);
+});
+
+Deno.test("send: the sender's own Letter Sealing being off sends plain without blaming the peer", async () => {
+	const line = makeLine({ sendReplies: ["E2EE_SENDER_DISABLED"] });
+	await line.send();
+	assertEquals(line.sends.map((s) => s.encrypted), [true, false]);
+	assertEquals(line.record("u-peer")?.supported, true);
+});
+
+Deno.test("send: a restriction passes through untouched", async () => {
+	const line = makeLine({ sendReplies: ["ABUSE_BLOCK"] });
+	const error = await assertRejects(() => line.send(), InternalError);
+	assertEquals(error.data.code, "ABUSE_BLOCK");
+	assertEquals(line.sends.length, 1);
+	assertEquals(line.record("u-peer")?.supported, true);
+});
+
+Deno.test("send: an unknown group starts plain and asks for no group key", async () => {
+	const line = makeLine();
+	await line.send("c-group");
+	assertEquals(line.rpc, ["sendMessage"]);
+	assertEquals(await line.e2ee.peerSendMode("c-group"), "plain");
+	line.store.set("e2eeGroupKeys:c-group", JSON.stringify({ keyId: 3 }));
+	assertEquals(await line.e2ee.peerSendMode("c-group"), "encrypt");
+});
+
+Deno.test("media preflight: a lookup without key id always asks LINE", async () => {
+	const line = makeLine();
+	line.store.set("e2eePeer:u-peer", JSON.stringify({ supported: false }));
+	await line.e2ee.getE2EELocalPublicKey("u-peer");
+	await line.e2ee.getE2EELocalPublicKey("u-peer");
+	assertEquals(line.rpc, ["negotiateE2EEPublicKey", "negotiateE2EEPublicKey"]);
+	assertEquals(line.record("u-peer")?.supported, true);
+	// The encryption that follows reuses the key the preflight fetched.
+	await line.e2ee.encryptE2EEMessage("u-peer", SECRET);
+	assertEquals(line.rpc.length, 2);
+});
+
+Deno.test("media preflight: a refusal keeps the error shape callers allow plain on", async () => {
+	const line = makeLine({ specVersion: -1 });
+	const error = await assertRejects(
+		() => line.e2ee.getE2EELocalPublicKey("u-peer"),
+		InternalError,
+	);
+	assertEquals(error.type, "Not support E2EE");
+	assertEquals(error.message, "u-peer");
+});

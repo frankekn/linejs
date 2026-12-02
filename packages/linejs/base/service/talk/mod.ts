@@ -1,5 +1,6 @@
 import { type BaseClient, InternalError } from "../../core/mod.ts";
-import type { ProtocolKey } from "../../thrift/mod.ts";
+import { markNeverDispatched } from "../../core/utils/error.ts";
+import type { NestedArray, ProtocolKey } from "../../thrift/mod.ts";
 import type { BaseService } from "../types.ts";
 import type * as LINETypes from "@frankekn/linejs-types";
 import { LINEStruct } from "../../thrift/mod.ts";
@@ -153,7 +154,13 @@ export class TalkService implements BaseService {
 			return await this.#sendMessageOnce(options, options.e2ee === true);
 		}
 		const to = options.to;
-		let mode = await this.client.e2ee.peerSendMode(to);
+		// The steps between attempts never put a message on the wire. When one
+		// fails, every attempt made so far was refused by LINE.
+		const local = <T>(step: Promise<T>): Promise<T> =>
+			step.catch((error: unknown) => {
+				throw markNeverDispatched(error);
+			});
+		let mode = await local(this.client.e2ee.peerSendMode(to));
 		const tried: PeerSendMode[] = [];
 		let rekeyed = false;
 		for (;;) {
@@ -171,8 +178,8 @@ export class TalkService implements BaseService {
 					next = step;
 				} else if (step === "rekey" && !rekeyed) {
 					rekeyed = true;
-					await this.client.e2ee.forgetPeerE2EE(to);
-					next = await this.client.e2ee.peerSendMode(to);
+					await local(this.client.e2ee.forgetPeerE2EE(to));
+					next = await local(this.client.e2ee.peerSendMode(to));
 				}
 				// At most one rekey, and never back to a mode LINE already
 				// refused (plain -> encrypt -> plain); only a renewed key may
@@ -181,13 +188,13 @@ export class TalkService implements BaseService {
 				const repeat = next !== undefined && tried.includes(next) &&
 					!(step === "rekey" && next === "encrypt");
 				if (next === undefined || tried.length >= 3 || repeat) {
-					await this.client.e2ee.forgetPeerE2EE(to);
+					await local(this.client.e2ee.forgetPeerE2EE(to));
 					throw error;
 				}
 				if (step === "encrypt") {
-					await this.client.e2ee.rememberPeerE2EE(to, true);
+					await local(this.client.e2ee.rememberPeerE2EE(to, true));
 				} else if (step === "plain" && E2EE_PLAIN_CODES.has(code)) {
-					await this.client.e2ee.rememberPeerE2EE(to, false);
+					await local(this.client.e2ee.rememberPeerE2EE(to, false));
 				}
 				mode = next;
 			}
@@ -202,53 +209,67 @@ export class TalkService implements BaseService {
 		const contentType = options.contentType ?? "NONE";
 		let { text, location, chunks } = options;
 		let contentMetadata = options.contentMetadata ?? {};
-		if (encrypt && !chunks && (text || location)) {
-			chunks = await this.client.e2ee.encryptE2EEMessage(
-				to,
-				text || location || "invalid",
-				contentType,
-			);
-			contentMetadata = {
-				...contentMetadata,
-				e2eeVersion: "2",
-				contentType: (ContentType(contentType) || 0).toString(),
-				e2eeMark: "2",
-			};
-			// The encrypted copy replaces them; LINE must not get the plaintext.
-			text = undefined;
-			location = undefined;
-		}
+		let message: NestedArray;
+		// Nothing has left this client until the request below is sent.
+		try {
+			if (encrypt && !chunks && (text || location)) {
+				chunks = await this.client.e2ee.encryptE2EEMessage(
+					to,
+					text || location || "invalid",
+					contentType,
+				);
+				contentMetadata = {
+					...contentMetadata,
+					e2eeVersion: "2",
+					contentType: (ContentType(contentType) || 0).toString(),
+					e2eeMark: "2",
+				};
+				// The encrypted copy replaces them; LINE must not get the plaintext.
+				text = undefined;
+				location = undefined;
+			}
 
-		const message = LINEStruct.sendMessage_args({
-			seq: await this.client.getReqseq(),
-			message: {
-				reactions: undefined,
-				to,
-				createdTime: 0,
-				deliveredTime: 0,
-				hasContent: false,
-				contentType,
-				contentMetadata,
-				sessionId: 0,
-				text,
-				location,
-				chunks,
-				relatedMessageId,
-				...relatedMessageId
-					? {
-						messageRelationType: "REPLY",
-						relatedMessageServiceCode: "TALK",
-					}
-					: {},
-			},
-		});
-		return await this.client.request.request(
-			message,
-			"sendMessage",
-			this.protocolType,
-			true,
-			this.requestPath,
-		);
+			message = LINEStruct.sendMessage_args({
+				seq: await this.client.getReqseq(),
+				message: {
+					reactions: undefined,
+					to,
+					createdTime: 0,
+					deliveredTime: 0,
+					hasContent: false,
+					contentType,
+					contentMetadata,
+					sessionId: 0,
+					text,
+					location,
+					chunks,
+					relatedMessageId,
+					...relatedMessageId
+						? {
+							messageRelationType: "REPLY",
+							relatedMessageServiceCode: "TALK",
+						}
+						: {},
+				},
+			});
+		} catch (error) {
+			throw markNeverDispatched(error);
+		}
+		try {
+			return await this.client.request.request(
+				message,
+				"sendMessage",
+				this.protocolType,
+				true,
+				this.requestPath,
+			);
+		} catch (error) {
+			// request() throws ClientClosed only before it sends anything.
+			if (error instanceof InternalError && error.type === "ClientClosed") {
+				markNeverDispatched(error);
+			}
+			throw error;
+		}
 	}
 
 	async sendCompactMessage(

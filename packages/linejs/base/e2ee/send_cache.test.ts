@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { Buffer } from "node:buffer";
 import nacl from "tweetnacl";
-import { InternalError } from "../core/utils/error.ts";
+import { InternalError, sendNeverDispatched } from "../core/utils/error.ts";
 import { TalkService } from "../service/talk/mod.ts";
 import { E2EE } from "./mod.ts";
 
@@ -19,6 +19,10 @@ type Reply = "ok" | string;
 function makeLine(options: {
 	specVersion?: number;
 	sendReplies?: Reply[];
+	/** How LINE answers getLastE2EEGroupSharedKey: a key, no key, or an error code. */
+	groupKey?: "found" | "empty" | string;
+	/** Runs while the group key request waits for LINE. */
+	duringGroupKey?: (store: Map<string, string>) => void;
 } = {}) {
 	const store = new Map<string, string>();
 	const self = nacl.box.keyPair();
@@ -62,6 +66,21 @@ function makeLine(options: {
 			},
 			getLastE2EEGroupSharedKey() {
 				rpc.push("getLastE2EEGroupSharedKey");
+				options.duringGroupKey?.(store);
+				const answer = options.groupKey;
+				if (answer === "empty") return Promise.resolve(undefined);
+				if (answer === "found") {
+					return Promise.resolve({ keyVersion: 2, groupKeyId: 3 });
+				}
+				if (answer) {
+					return Promise.reject(
+						new InternalError("RequestError", answer, { code: answer }),
+					);
+				}
+				return Promise.reject(new Error("unexpected group key RPC"));
+			},
+			registerE2EEGroupKey() {
+				rpc.push("registerE2EEGroupKey");
 				return Promise.reject(new Error("unexpected group key RPC"));
 			},
 			getLastE2EEPublicKeys() {
@@ -93,6 +112,7 @@ function makeLine(options: {
 	base.e2ee = e2ee;
 	const talk = new TalkService(base as never);
 	return {
+		base,
 		store,
 		rpc,
 		sends,
@@ -249,13 +269,70 @@ Deno.test("send: a restriction passes through untouched", async () => {
 	assertEquals(line.record("u-peer")?.supported, true);
 });
 
-Deno.test("send: an unknown group starts plain and asks for no group key", async () => {
-	const line = makeLine();
-	await line.send("c-group");
-	assertEquals(line.rpc, ["sendMessage"]);
-	assertEquals(await line.e2ee.peerSendMode("c-group"), "plain");
+Deno.test("send: an unknown group is asked for its key before the first send", async () => {
+	const line = makeLine({ groupKey: "found" });
+	assertEquals(await line.e2ee.peerSendMode("c-group"), "encrypt");
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+	assertEquals(line.record("c-group"), undefined);
+	// A group whose key this client holds is not asked again.
 	line.store.set("e2eeGroupKeys:c-group", JSON.stringify({ keyId: 3 }));
 	assertEquals(await line.e2ee.peerSendMode("c-group"), "encrypt");
+	assertEquals(line.rpc.length, 1);
+});
+
+Deno.test("send: a group without a key goes plain once asked, registers none, and is remembered", async () => {
+	const line = makeLine({ groupKey: "NOT_FOUND" });
+	await line.send("c-group");
+	await line.send("c-group");
+	assertEquals(line.rpc, [
+		"getLastE2EEGroupSharedKey",
+		"sendMessage",
+		"sendMessage",
+	]);
+	assertEquals(line.sends[0], { plaintext: true, encrypted: false });
+	assertEquals(line.record("c-group"), { supported: false });
+});
+
+Deno.test("send: a key unwrapped while LINE answers NOT_FOUND wins over it", async () => {
+	const line = makeLine({
+		groupKey: "NOT_FOUND",
+		// An incoming message unwrapped the group's key in the meantime.
+		duringGroupKey: (store) =>
+			store.set("e2eeGroupKeys:c-group", JSON.stringify({ keyId: 3 })),
+	});
+	assertEquals(await line.e2ee.peerSendMode("c-group"), "encrypt");
+	assertEquals(line.record("c-group"), undefined);
+});
+
+Deno.test("send: a group key answer without a key ends the send", async () => {
+	const line = makeLine({ groupKey: "empty" });
+	const error = await assertRejects(() => line.send("c-group"), InternalError);
+	assertEquals(error.type, "E2EEGroupKey");
+	assert(sendNeverDispatched(error));
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+	assertEquals(line.record("c-group"), undefined);
+});
+
+Deno.test("send: a room is not asked for a group key and starts plain", async () => {
+	const line = makeLine({ groupKey: "NOT_FOUND" });
+	assertEquals(await line.e2ee.peerSendMode("r-room"), "plain");
+	assertEquals(line.rpc, []);
+	assertEquals(line.record("r-room"), undefined);
+	line.store.set("e2eeGroupKeys:r-room", JSON.stringify({ keyId: 3 }));
+	assertEquals(await line.e2ee.peerSendMode("r-room"), "encrypt");
+});
+
+Deno.test("send: any other answer to the group key request ends the send unchanged", async () => {
+	for (const code of ["ABUSE_BLOCK", "INTERNAL_ERROR"]) {
+		const line = makeLine({ groupKey: code });
+		const error = await assertRejects(
+			() => line.send("c-group"),
+			InternalError,
+		);
+		assertEquals(error.data.code, code);
+		assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+		assertEquals(line.record("c-group"), undefined);
+	}
 });
 
 Deno.test("media preflight: a lookup without key id always asks LINE", async () => {
@@ -278,4 +355,97 @@ Deno.test("media preflight: a refusal keeps the error shape callers allow plain 
 	);
 	assertEquals(error.type, "Not support E2EE");
 	assertEquals(error.message, "u-peer");
+});
+
+// A caller that keeps a requestId per send needs to know when no attempt
+// could have stored the message, so it can say "not sent" instead of
+// "unknown". The marker never changes the error itself.
+
+Deno.test("send: a failure before the request leaves is marked never dispatched", async () => {
+	const line = makeLine();
+	const failure = new Error("reqseq store unavailable");
+	line.base.getReqseq = () => Promise.reject(failure);
+	const error = await assertRejects(() => line.send());
+	assert(error === failure);
+	assert(sendNeverDispatched(error));
+	assertEquals(line.rpc, ["negotiateE2EEPublicKey"]);
+});
+
+Deno.test("send: a closed client is marked never dispatched", async () => {
+	const line = makeLine();
+	line.base.request = {
+		request() {
+			return Promise.reject(
+				new InternalError("ClientClosed", "client has been disabled"),
+			);
+		},
+	};
+	const error = await assertRejects(() => line.send());
+	assert(error instanceof InternalError && error.type === "ClientClosed");
+	assert(sendNeverDispatched(error));
+});
+
+Deno.test("send: an answer or a lost reply from LINE is not marked", async () => {
+	for (const reply of ["ABUSE_BLOCK", "INTERNAL_ERROR"]) {
+		const line = makeLine({ sendReplies: [reply] });
+		const error = await assertRejects(() => line.send());
+		assert(error instanceof InternalError);
+		assertEquals(error.data.code, reply);
+		assert(!sendNeverDispatched(error));
+	}
+	const line = makeLine();
+	const lost = new TypeError("connection reset");
+	line.base.request = { request: () => Promise.reject(lost) };
+	const error = await assertRejects(() => line.send());
+	assert(error === lost);
+	assert(!sendNeverDispatched(error));
+});
+
+Deno.test("send: a restriction on the group key lookup stays unchanged and is marked", async () => {
+	const line = makeLine({ groupKey: "ABUSE_BLOCK" });
+	const error = await assertRejects(() => line.send("c-group"));
+	assert(error instanceof InternalError);
+	assertEquals(error.type, "RequestError");
+	assertEquals(error.data.code, "ABUSE_BLOCK");
+	assert(sendNeverDispatched(error));
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+});
+
+Deno.test("send: after a refused attempt, a local failure is marked and a lost reply is not", async () => {
+	// LINE refuses the encrypted attempt and asks for plain; the plain
+	// attempt then fails before it leaves.
+	const line = makeLine({ sendReplies: ["E2EE_RETRY_PLAIN"] });
+	let seq = 0;
+	const failure = new Error("reqseq store unavailable");
+	line.base.getReqseq = () =>
+		++seq === 1 ? Promise.resolve(1) : Promise.reject(failure);
+	const error = await assertRejects(() => line.send());
+	assert(error === failure);
+	assert(sendNeverDispatched(error));
+	assertEquals(line.rpc, ["negotiateE2EEPublicKey", "sendMessage"]);
+
+	// The same refusal followed by a plain attempt whose reply is lost.
+	const other = makeLine();
+	const lost = new TypeError("connection reset");
+	let attempt = 0;
+	other.base.request = {
+		request(_value: unknown, methodName: string) {
+			other.rpc.push(methodName);
+			return ++attempt === 1
+				? Promise.reject(
+					new InternalError("RequestError", "E2EE_RETRY_PLAIN", {
+						code: "E2EE_RETRY_PLAIN",
+					}),
+				)
+				: Promise.reject(lost);
+		},
+	};
+	const second = await assertRejects(() => other.send());
+	assert(second === lost);
+	assert(!sendNeverDispatched(second));
+	assertEquals(other.rpc, [
+		"negotiateE2EEPublicKey",
+		"sendMessage",
+		"sendMessage",
+	]);
 });

@@ -396,9 +396,16 @@ export class E2EE {
 	 * Whether an automatic send to `to` starts encrypted. A user with no
 	 * record is asked once (that request also fetches the key the encrypted
 	 * send needs). A group with no record counts as encrypted when this client
-	 * has unwrapped one of its keys before; otherwise the send starts plain and
-	 * LINE's refusal switches it, so an unknown group never gets a key
-	 * registered just because something was sent to it.
+	 * has unwrapped one of its keys before. Otherwise LINE is asked for the
+	 * group's current key before the first send, as the LINE app does
+	 * (26.14: jg8/c4.f builds the message through kg8/b.a, which calls
+	 * md8/f0.l -> getLastE2EEGroupSharedKey for a group without a local
+	 * record, before TalkServiceClient.m0 sends it). A group without a key is
+	 * remembered as plain until this client unwraps one of its keys. Unlike
+	 * the app, no key is registered for it here (md8/f0.b), and this client
+	 * has no Letter Sealing switch (md8/c.d). A room is not asked: how LINE
+	 * answers this request for a room is unverified, and an unexpected answer
+	 * would end every send to it.
 	 */
 	public async peerSendMode(
 		to: string,
@@ -427,7 +434,42 @@ export class E2EE {
 			toType === LINETypes.enums.MIDType.ROOM
 		) {
 			const groupKey = await this.client.storage.get(`e2eeGroupKeys:${to}`);
-			return groupKey ? "encrypt" : "plain";
+			if (groupKey) return "encrypt";
+			if (toType === LINETypes.enums.MIDType.ROOM) return "plain";
+			try {
+				const shared = await this.client.talk.getLastE2EEGroupSharedKey({
+					keyVersion: 2,
+					chatMid: to,
+				}, signal);
+				if (shared) return "encrypt";
+				// No key and no NOT_FOUND is not an answer that allows plain.
+				throw new InternalError(
+					"E2EEGroupKey",
+					"LINE answered the group key request without a key",
+				);
+			} catch (error) {
+				// Only "this group has no key" allows plain; anything else,
+				// a restriction included, ends the send unchanged.
+				if (
+					!(error instanceof InternalError &&
+						error.data?.code === "NOT_FOUND")
+				) {
+					throw error;
+				}
+			}
+			// A message received meanwhile may have unwrapped a key. That
+			// unwrap stores the key, then drops a plain record; this side
+			// writes the record, then looks for a key. In any order one of
+			// the two sees the other, so a stale "no key" cannot stay. The
+			// write ignores the signal so a cancel cannot skip the look.
+			await this.rememberPeerE2EE(to, false);
+			if (await this.client.storage.get(`e2eeGroupKeys:${to}`)) {
+				await this.forgetPeerE2EE(to);
+				signal?.throwIfAborted();
+				return "encrypt";
+			}
+			signal?.throwIfAborted();
+			return "plain";
 		}
 		return "plain";
 	}
@@ -662,10 +704,20 @@ export class E2EE {
 		signal?.throwIfAborted();
 		// Consumers that predate the per-keyId slot only know the unsuffixed
 		// one, so keep it pointing at the key used most recently.
-		await abortable(
-			() => this.client.storage.set(`e2eeGroupKeys:${mid}`, key),
-			signal,
-		);
+		try {
+			await abortable(
+				() => this.client.storage.set(`e2eeGroupKeys:${mid}`, key),
+				signal,
+			);
+		} finally {
+			// A key from LINE means the group takes encrypted messages, so a
+			// record left by an earlier "no key" answer must not keep its sends
+			// plain. This runs after the key is stored (peerSendMode relies on
+			// that order) and also on a cancel, which can land the write anyway.
+			// A send that LINE then answers with a plain code records it again.
+			const record = await this.readPeerRecord(mid);
+			if (record && !record.supported) await this.forgetPeerE2EE(mid);
+		}
 		signal?.throwIfAborted();
 		return data;
 	}

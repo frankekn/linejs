@@ -1,4 +1,4 @@
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import { Buffer } from "node:buffer";
 import crypto from "node:crypto";
 import nacl from "tweetnacl";
@@ -51,6 +51,10 @@ function makeFixture(opts: {
 				const commit = () => store.set(k, v);
 				if (opts.onSet) return opts.onSet(k, v, commit);
 				commit();
+				return Promise.resolve();
+			},
+			delete(k: string) {
+				store.delete(k);
 				return Promise.resolve();
 			},
 		},
@@ -462,4 +466,40 @@ Deno.test("group key — a generation the server dropped falls back to the last 
 	]);
 	assertEquals(key, { privKey: expectedPrivKey(9), keyId: 9 });
 	assertEquals(cachedAt(store, `e2eeGroupKeys:${GROUP_MID}:9`), key);
+});
+
+Deno.test("group key — a key from LINE ends a group's plain record", async () => {
+	const { e2ee, store } = makeFixture({ served: [9], lastKeyId: 9 });
+	// The first send found no key and remembered the group as plain.
+	store.set(`e2eePeer:${GROUP_MID}`, JSON.stringify({ supported: false }));
+	await e2ee.getE2EELocalPublicKey(GROUP_MID, undefined);
+	assertEquals(store.has(`e2eePeer:${GROUP_MID}`), false);
+	assertEquals(await e2ee.peerSendMode(GROUP_MID), "encrypt");
+});
+
+Deno.test("group key — a key from LINE keeps an encrypted record", async () => {
+	const { e2ee, store } = makeFixture({ served: [9], lastKeyId: 9 });
+	const record = JSON.stringify({ supported: true });
+	store.set(`e2eePeer:${GROUP_MID}`, record);
+	await e2ee.getE2EELocalPublicKey(GROUP_MID, undefined);
+	assertEquals(store.get(`e2eePeer:${GROUP_MID}`), record);
+});
+
+Deno.test("group key — a cancel after the key is stored still ends a plain record", async () => {
+	const controller = new AbortController();
+	const { e2ee, store } = makeFixture({
+		served: [9],
+		lastKeyId: 9,
+		onSet: (key, _value, commit) => {
+			commit();
+			if (key === `e2eeGroupKeys:${GROUP_MID}`) controller.abort();
+			return Promise.resolve();
+		},
+	});
+	store.set(`e2eePeer:${GROUP_MID}`, JSON.stringify({ supported: false }));
+	await assertRejects(() =>
+		e2ee.getE2EELocalPublicKey(GROUP_MID, undefined, controller.signal)
+	);
+	assertEquals(store.has(`e2eeGroupKeys:${GROUP_MID}`), true);
+	assertEquals(store.has(`e2eePeer:${GROUP_MID}`), false);
 });

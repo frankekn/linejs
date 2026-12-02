@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { Buffer } from "node:buffer";
 import nacl from "tweetnacl";
-import { InternalError } from "../core/utils/error.ts";
+import { InternalError, sendNeverDispatched } from "../core/utils/error.ts";
 import { TalkService } from "../service/talk/mod.ts";
 import { E2EE } from "./mod.ts";
 
@@ -108,6 +108,7 @@ function makeLine(options: {
 	base.e2ee = e2ee;
 	const talk = new TalkService(base as never);
 	return {
+		base,
 		store,
 		rpc,
 		sends,
@@ -321,4 +322,58 @@ Deno.test("media preflight: a refusal keeps the error shape callers allow plain 
 	);
 	assertEquals(error.type, "Not support E2EE");
 	assertEquals(error.message, "u-peer");
+});
+
+// A caller that keeps a requestId per send needs to know when no attempt
+// could have stored the message, so it can say "not sent" instead of
+// "unknown". The marker never changes the error itself.
+
+Deno.test("send: a failure before the request leaves is marked never dispatched", async () => {
+	const line = makeLine();
+	const failure = new Error("reqseq store unavailable");
+	line.base.getReqseq = () => Promise.reject(failure);
+	const error = await assertRejects(() => line.send());
+	assert(error === failure);
+	assert(sendNeverDispatched(error));
+	assertEquals(line.rpc, ["negotiateE2EEPublicKey"]);
+});
+
+Deno.test("send: a closed client is marked never dispatched", async () => {
+	const line = makeLine();
+	line.base.request = {
+		request() {
+			return Promise.reject(
+				new InternalError("ClientClosed", "client has been disabled"),
+			);
+		},
+	};
+	const error = await assertRejects(() => line.send());
+	assert(error instanceof InternalError && error.type === "ClientClosed");
+	assert(sendNeverDispatched(error));
+});
+
+Deno.test("send: an answer or a lost reply from LINE is not marked", async () => {
+	for (const reply of ["ABUSE_BLOCK", "INTERNAL_ERROR"]) {
+		const line = makeLine({ sendReplies: [reply] });
+		const error = await assertRejects(() => line.send());
+		assert(error instanceof InternalError);
+		assertEquals(error.data.code, reply);
+		assert(!sendNeverDispatched(error));
+	}
+	const line = makeLine();
+	const lost = new TypeError("connection reset");
+	line.base.request = { request: () => Promise.reject(lost) };
+	const error = await assertRejects(() => line.send());
+	assert(error === lost);
+	assert(!sendNeverDispatched(error));
+});
+
+Deno.test("send: a restriction on the group key lookup stays unchanged and is marked", async () => {
+	const line = makeLine({ groupKey: "ABUSE_BLOCK" });
+	const error = await assertRejects(() => line.send("c-group"));
+	assert(error instanceof InternalError);
+	assertEquals(error.type, "TalkException");
+	assertEquals(error.data.code, "ABUSE_BLOCK");
+	assert(sendNeverDispatched(error));
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
 });

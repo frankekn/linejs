@@ -9,11 +9,11 @@ import { type BaseStorage, MemoryStorage } from "../storage/mod.ts";
 import { TypedEventEmitter } from "./typed-event-emitter/index.ts";
 
 import type { ClientEvents, Log } from "./utils/events.ts";
-import { InternalError } from "./utils/error.ts";
+import { InternalError, sendNeverDispatched } from "./utils/error.ts";
 import { type Continuable, continueRequest } from "./utils/continue.ts";
 
 export type { Continuable, Device, DeviceDetails, Log };
-export { continueRequest, InternalError };
+export { continueRequest, InternalError, sendNeverDispatched };
 
 import {
 	AuthService,

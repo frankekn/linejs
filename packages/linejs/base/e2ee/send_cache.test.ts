@@ -19,6 +19,8 @@ type Reply = "ok" | string;
 function makeLine(options: {
 	specVersion?: number;
 	sendReplies?: Reply[];
+	/** How LINE answers getLastE2EEGroupSharedKey: a key, or an error code. */
+	groupKey?: "found" | string;
 } = {}) {
 	const store = new Map<string, string>();
 	const self = nacl.box.keyPair();
@@ -62,6 +64,19 @@ function makeLine(options: {
 			},
 			getLastE2EEGroupSharedKey() {
 				rpc.push("getLastE2EEGroupSharedKey");
+				const answer = options.groupKey;
+				if (answer === "found") {
+					return Promise.resolve({ keyVersion: 2, groupKeyId: 3 });
+				}
+				if (answer) {
+					return Promise.reject(
+						new InternalError("TalkException", answer, { code: answer }),
+					);
+				}
+				return Promise.reject(new Error("unexpected group key RPC"));
+			},
+			registerE2EEGroupKey() {
+				rpc.push("registerE2EEGroupKey");
 				return Promise.reject(new Error("unexpected group key RPC"));
 			},
 			getLastE2EEPublicKeys() {
@@ -249,13 +264,41 @@ Deno.test("send: a restriction passes through untouched", async () => {
 	assertEquals(line.record("u-peer")?.supported, true);
 });
 
-Deno.test("send: an unknown group starts plain and asks for no group key", async () => {
-	const line = makeLine();
-	await line.send("c-group");
-	assertEquals(line.rpc, ["sendMessage"]);
-	assertEquals(await line.e2ee.peerSendMode("c-group"), "plain");
+Deno.test("send: an unknown group is asked for its key before the first send", async () => {
+	const line = makeLine({ groupKey: "found" });
+	assertEquals(await line.e2ee.peerSendMode("c-group"), "encrypt");
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+	assertEquals(line.record("c-group"), undefined);
+	// A group whose key this client holds is not asked again.
 	line.store.set("e2eeGroupKeys:c-group", JSON.stringify({ keyId: 3 }));
 	assertEquals(await line.e2ee.peerSendMode("c-group"), "encrypt");
+	assertEquals(line.rpc.length, 1);
+});
+
+Deno.test("send: a group without a key goes plain once asked, registers none, and is remembered", async () => {
+	const line = makeLine({ groupKey: "NOT_FOUND" });
+	await line.send("r-room");
+	await line.send("r-room");
+	assertEquals(line.rpc, [
+		"getLastE2EEGroupSharedKey",
+		"sendMessage",
+		"sendMessage",
+	]);
+	assertEquals(line.sends[0], { plaintext: true, encrypted: false });
+	assertEquals(line.record("r-room"), { supported: false });
+});
+
+Deno.test("send: any other answer to the group key request ends the send unchanged", async () => {
+	for (const code of ["ABUSE_BLOCK", "INTERNAL_ERROR"]) {
+		const line = makeLine({ groupKey: code });
+		const error = await assertRejects(
+			() => line.send("c-group"),
+			InternalError,
+		);
+		assertEquals(error.data.code, code);
+		assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+		assertEquals(line.record("c-group"), undefined);
+	}
 });
 
 Deno.test("media preflight: a lookup without key id always asks LINE", async () => {

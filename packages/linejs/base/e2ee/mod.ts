@@ -396,9 +396,13 @@ export class E2EE {
 	 * Whether an automatic send to `to` starts encrypted. A user with no
 	 * record is asked once (that request also fetches the key the encrypted
 	 * send needs). A group with no record counts as encrypted when this client
-	 * has unwrapped one of its keys before; otherwise the send starts plain and
-	 * LINE's refusal switches it, so an unknown group never gets a key
-	 * registered just because something was sent to it.
+	 * has unwrapped one of its keys before. Otherwise LINE is asked for the
+	 * group's current key before the first send, as the LINE app does
+	 * (26.14: jg8/c4.f builds the message through kg8/b.a, which calls
+	 * md8/f0.l -> getLastE2EEGroupSharedKey for a group without a local
+	 * record, before TalkServiceClient.m0 sends it). A group without a key is
+	 * remembered as plain. Unlike the app, no key is registered for it here
+	 * (md8/f0.b), and this client has no Letter Sealing switch (md8/c.d).
 	 */
 	public async peerSendMode(
 		to: string,
@@ -427,7 +431,25 @@ export class E2EE {
 			toType === LINETypes.enums.MIDType.ROOM
 		) {
 			const groupKey = await this.client.storage.get(`e2eeGroupKeys:${to}`);
-			return groupKey ? "encrypt" : "plain";
+			if (groupKey) return "encrypt";
+			try {
+				const shared = await this.client.talk.getLastE2EEGroupSharedKey({
+					keyVersion: 2,
+					chatMid: to,
+				}, signal);
+				if (shared) return "encrypt";
+			} catch (error) {
+				// Only "this group has no key" allows plain; anything else,
+				// a restriction included, ends the send unchanged.
+				if (
+					!(error instanceof InternalError &&
+						error.data?.code === "NOT_FOUND")
+				) {
+					throw error;
+				}
+			}
+			await this.rememberPeerE2EE(to, false);
+			return "plain";
 		}
 		return "plain";
 	}

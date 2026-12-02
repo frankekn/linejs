@@ -5,6 +5,7 @@ import type * as LINETypes from "@frankekn/linejs-types";
 import { LINEStruct } from "../../thrift/mod.ts";
 import type { Buffer } from "node:buffer";
 import { ContentType } from "../../thrift/readwrite/struct.ts";
+import type { PeerSendMode } from "../../e2ee/mod.ts";
 import {
 	COMPACT_E2EE_MESSAGE_ENDPOINT,
 	COMPACT_PLAIN_MESSAGE_ENDPOINT,
@@ -17,6 +18,61 @@ import {
 } from "./compact.ts";
 
 export type { CompactMessageResponse, SendCompactMessageOptions };
+
+/** Options for {@link TalkService.sendMessage}. */
+export interface SendMessageOptions {
+	to: string;
+	text?: string;
+	contentType?: LINETypes.ContentType;
+	contentMetadata?: Record<string, string>;
+	relatedMessageId?: string;
+	location?: LINETypes.Location;
+	chunks?: string[] | Buffer[];
+	/**
+	 * true or false forces the mode with no fallback. Left out, the mode
+	 * comes from what the client knows about the chat, and LINE's E2EE error
+	 * codes switch it.
+	 */
+	e2ee?: boolean;
+}
+
+/** LINE asks for a plain send: Letter Sealing is off for this chat. */
+const E2EE_PLAIN_CODES = new Set([
+	"E2EE_RETRY_PLAIN",
+	"E2EE_GROUP_TOO_MANY_MEMBERS",
+]);
+
+/**
+ * What the LINE app does with an E2EE error code on a send (md8/c, md8/j in
+ * LINE 26.14 for Android): receiver-key codes renew the peer's key and send
+ * again; the plain codes forget the peer and send plain; the sender codes turn
+ * the user's own Letter Sealing off and send again, which is plain as well.
+ * Codes it does not resend on are left to the caller.
+ */
+function e2eeSendStep(
+	code: string,
+	mode: PeerSendMode,
+): PeerSendMode | "rekey" | undefined {
+	if (mode === "plain") {
+		// A refused plain send means the chat wants encryption, whatever the
+		// exact code; this is what the client always did.
+		return "encrypt";
+	}
+	if (
+		E2EE_PLAIN_CODES.has(code) || code === "E2EE_SENDER_DISABLED" ||
+		code === "E2EE_SENDER_NOT_ALLOWED"
+	) {
+		return "plain";
+	}
+	if (
+		code === "E2EE_RETRY_ENCRYPT" || code === "E2EE_UPDATE_RECEIVER_KEY" ||
+		code === "E2EE_RECEIVER_DISABLED" ||
+		code === "E2EE_RECEIVER_NOT_ALLOWED" || code === "E2EE_INVALID_VERSION"
+	) {
+		return "rekey";
+	}
+	return undefined;
+}
 
 export class TalkService implements BaseService {
 	client: BaseClient;
@@ -88,53 +144,79 @@ export class TalkService implements BaseService {
 	 * @returns A promise that resolves to the sent message.
 	 * @throws Will throw an error if the message sending fails.
 	 */
-	async sendMessage(options: {
-		to: string;
-		text?: string;
-		contentType?: LINETypes.ContentType;
-		contentMetadata?: Record<string, string>;
-		relatedMessageId?: string;
-		location?: LINETypes.Location;
-		chunks?: string[] | Buffer[];
-		e2ee?: boolean;
-	}): Promise<LINETypes.Message> {
-		const {
-			to,
-			text,
-			contentType,
-			contentMetadata,
-			relatedMessageId,
-			location,
-			e2ee,
-			chunks,
-		} = {
-			contentType: "NONE" as LINETypes.ContentType,
-			contentMetadata: {},
-			...options,
-		};
-		if ((e2ee && !chunks && location) || (e2ee && !chunks && text)) {
-			const chunks = await this.client.e2ee.encryptE2EEMessage(
+	async sendMessage(options: SendMessageOptions): Promise<LINETypes.Message> {
+		const automatic = options.e2ee === undefined && !options.chunks &&
+			Boolean(options.text || options.location);
+		if (!automatic) {
+			// The caller chose (or already encrypted the chunks). Sending the
+			// same request again cannot answer an E2EE refusal, so it is not.
+			return await this.#sendMessageOnce(options, options.e2ee === true);
+		}
+		const to = options.to;
+		let mode = await this.client.e2ee.peerSendMode(to);
+		const tried: PeerSendMode[] = [];
+		let rekeyed = false;
+		for (;;) {
+			try {
+				return await this.#sendMessageOnce(options, mode === "encrypt");
+			} catch (error) {
+				tried.push(mode);
+				const code = error instanceof InternalError
+					? String(error.data?.code ?? "")
+					: "";
+				if (!code.includes("E2EE")) throw error;
+				const step = e2eeSendStep(code, mode);
+				let next: PeerSendMode | undefined;
+				if (step === "encrypt" || step === "plain") {
+					next = step;
+				} else if (step === "rekey" && !rekeyed) {
+					rekeyed = true;
+					await this.client.e2ee.forgetPeerE2EE(to);
+					next = await this.client.e2ee.peerSendMode(to);
+				}
+				// At most one rekey, and never back to a mode LINE already
+				// refused (plain -> encrypt -> plain); only a renewed key may
+				// try encrypting again. A send makes at most three attempts;
+				// the LINE app also caps resends per message (md8/j).
+				const repeat = next !== undefined && tried.includes(next) &&
+					!(step === "rekey" && next === "encrypt");
+				if (next === undefined || tried.length >= 3 || repeat) {
+					await this.client.e2ee.forgetPeerE2EE(to);
+					throw error;
+				}
+				if (step === "encrypt") {
+					await this.client.e2ee.rememberPeerE2EE(to, true);
+				} else if (step === "plain" && E2EE_PLAIN_CODES.has(code)) {
+					await this.client.e2ee.rememberPeerE2EE(to, false);
+				}
+				mode = next;
+			}
+		}
+	}
+
+	async #sendMessageOnce(
+		options: SendMessageOptions,
+		encrypt: boolean,
+	): Promise<LINETypes.Message> {
+		const { to, relatedMessageId } = options;
+		const contentType = options.contentType ?? "NONE";
+		let { text, location, chunks } = options;
+		let contentMetadata = options.contentMetadata ?? {};
+		if (encrypt && !chunks && (text || location)) {
+			chunks = await this.client.e2ee.encryptE2EEMessage(
 				to,
 				text || location || "invalid",
 				contentType,
 			);
-			const _contentMetadata = {
+			contentMetadata = {
 				...contentMetadata,
-				...{
-					e2eeVersion: "2",
-					contentType: (ContentType(contentType) || 0).toString(),
-					e2eeMark: "2",
-				},
+				e2eeVersion: "2",
+				contentType: (ContentType(contentType) || 0).toString(),
+				e2eeMark: "2",
 			};
-			const options = {
-				to,
-				contentType,
-				contentMetadata: _contentMetadata,
-				relatedMessageId,
-				e2ee,
-				chunks,
-			};
-			return this.sendMessage(options);
+			// The encrypted copy replaces them; LINE must not get the plaintext.
+			text = undefined;
+			location = undefined;
 		}
 
 		const message = LINEStruct.sendMessage_args({
@@ -160,29 +242,13 @@ export class TalkService implements BaseService {
 					: {},
 			},
 		});
-		try {
-			return await this.client.request.request(
-				message,
-				"sendMessage",
-				this.protocolType,
-				true,
-				this.requestPath,
-			);
-		} catch (error) {
-			if (
-				error instanceof InternalError &&
-				// `data` defaults to `{}` and only some throw sites fill in a
-				// code, so reading `.toString()` off it threw a TypeError from
-				// inside this handler and buried the error it was inspecting.
-				String(error.data?.code ?? "").includes("E2EE") &&
-				typeof e2ee === "undefined"
-			) {
-				options.e2ee = true;
-				return this.sendMessage(options);
-			} else {
-				throw error;
-			}
-		}
+		return await this.client.request.request(
+			message,
+			"sendMessage",
+			this.protocolType,
+			true,
+			this.requestPath,
+		);
 	}
 
 	async sendCompactMessage(

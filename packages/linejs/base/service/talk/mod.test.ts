@@ -28,6 +28,10 @@ function makeStubClient(respond: (call: number) => Promise<unknown>) {
 				return Promise.resolve(7);
 			},
 			e2ee: {
+				// No record: the automatic mode starts plain, as sends always did.
+				peerSendMode: () => Promise.resolve("plain"),
+				rememberPeerE2EE: () => Promise.resolve(),
+				forgetPeerE2EE: () => Promise.resolve(),
 				encryptE2EEMessage: (to: string) => {
 					encryptedFor.push(to);
 					return Promise.resolve([new Uint8Array([1, 2, 3])]);

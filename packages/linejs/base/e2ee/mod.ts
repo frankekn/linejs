@@ -17,6 +17,40 @@ export interface GroupKey {
 }
 
 /**
+ * What this client last learned about a chat's Letter Sealing, persisted as
+ * `e2eePeer:<mid>`. The LINE app keeps the same per-peer record (supported
+ * flag, current key id) and sends with it, refreshing only when the server
+ * answers a send with an E2EE error code. Asking LINE before every send, or
+ * sending the plaintext first to see whether it is refused, is traffic the
+ * official clients never produce.
+ */
+export interface PeerE2EERecord {
+	supported: boolean;
+	keyId?: number;
+	specVersion?: number;
+}
+
+export type PeerSendMode = "encrypt" | "plain";
+
+interface PeerPublicKey {
+	keyId: number;
+	key: Buffer;
+	specVersion: number;
+}
+
+function isPeerE2EERecord(value: unknown): value is PeerE2EERecord {
+	if (typeof value !== "object" || value === null) return false;
+	if (!("supported" in value) || typeof value.supported !== "boolean") {
+		return false;
+	}
+	if ("keyId" in value && typeof value.keyId !== "number") return false;
+	if ("specVersion" in value && typeof value.specVersion !== "number") {
+		return false;
+	}
+	return true;
+}
+
+/**
  * Self E2EE key material as linejs persists it (storage key
  * `e2eeKeys:*`). `privKey`/`pubKey` are base64 strings; `keyId` is the
  * integer id LINE assigns to the key.
@@ -246,6 +280,158 @@ export class E2EE {
 			signal,
 		);
 	}
+	private async readPeerRecord(
+		mid: string,
+	): Promise<PeerE2EERecord | undefined> {
+		const raw = await this.client.storage.get(`e2eePeer:${mid}`);
+		if (typeof raw !== "string") return undefined;
+		let value: unknown;
+		try {
+			value = JSON.parse(raw);
+		} catch {
+			return undefined;
+		}
+		return isPeerE2EERecord(value) ? value : undefined;
+	}
+
+	private async writePeerRecord(
+		mid: string,
+		record: PeerE2EERecord,
+		signal?: AbortSignal,
+	): Promise<void> {
+		await abortable(
+			() => this.client.storage.set(`e2eePeer:${mid}`, JSON.stringify(record)),
+			signal,
+		);
+		signal?.throwIfAborted();
+	}
+
+	/** Records whether a chat takes encrypted messages, as the server said. */
+	public async rememberPeerE2EE(
+		mid: string,
+		supported: boolean,
+	): Promise<void> {
+		await this.writePeerRecord(mid, { supported });
+	}
+
+	/** Drops the record so the next send or lookup asks LINE again. */
+	public async forgetPeerE2EE(mid: string): Promise<void> {
+		await this.client.storage.delete(`e2eePeer:${mid}`);
+	}
+
+	/**
+	 * The only caller of negotiateE2EEPublicKey. It stores the peer's current
+	 * key and the record, and throws the same refusals as before ("Not support
+	 * E2EE" with the mid, or LINE's own E2EE_RETRY_PLAIN), which callers use to
+	 * decide that a plain send is allowed.
+	 */
+	private async negotiatePeer(
+		mid: string,
+		signal?: AbortSignal,
+	): Promise<PeerPublicKey> {
+		let result: LINETypes.E2EENegotiationResult;
+		try {
+			result = await this.client.talk.negotiateE2EEPublicKey({ mid }, signal);
+		} catch (error) {
+			if (
+				error instanceof InternalError &&
+				error.data?.code === "E2EE_RETRY_PLAIN"
+			) {
+				await this.writePeerRecord(mid, { supported: false }, signal);
+			}
+			throw error;
+		}
+		signal?.throwIfAborted();
+		if (result.specVersion === -1) {
+			await this.writePeerRecord(mid, { supported: false }, signal);
+			throw new InternalError("Not support E2EE", `${mid}`);
+		}
+		const keyId = result.publicKey.keyId;
+		const key = Buffer.from(result.publicKey.keyData);
+		await abortable(
+			() =>
+				this.client.storage.set(
+					`e2eePublicKeys:${mid}:${keyId}`,
+					key.toString("base64"),
+				),
+			signal,
+		);
+		await this.writePeerRecord(mid, {
+			supported: true,
+			keyId,
+			specVersion: result.specVersion,
+		}, signal);
+		return { keyId, key, specVersion: result.specVersion };
+	}
+
+	/**
+	 * The peer's current key for encrypting, from the record when it has one.
+	 * A negative record is not trusted here: only the plain/encrypt decision
+	 * in sendMessage reads it, where LINE refuses a wrong plain send.
+	 */
+	private async peerPublicKey(
+		mid: string,
+		signal?: AbortSignal,
+	): Promise<PeerPublicKey> {
+		const record = await this.readPeerRecord(mid);
+		if (
+			record?.supported && record.keyId !== undefined &&
+			record.specVersion !== undefined
+		) {
+			const key = await this.client.storage.get(
+				`e2eePublicKeys:${mid}:${record.keyId}`,
+			);
+			if (typeof key === "string" && key) {
+				return {
+					keyId: record.keyId,
+					key: Buffer.from(key, "base64"),
+					specVersion: record.specVersion,
+				};
+			}
+		}
+		return await this.negotiatePeer(mid, signal);
+	}
+
+	/**
+	 * Whether an automatic send to `to` starts encrypted. A user with no
+	 * record is asked once (that request also fetches the key the encrypted
+	 * send needs). A group with no record counts as encrypted when this client
+	 * has unwrapped one of its keys before; otherwise the send starts plain and
+	 * LINE's refusal switches it, so an unknown group never gets a key
+	 * registered just because something was sent to it.
+	 */
+	public async peerSendMode(
+		to: string,
+		signal?: AbortSignal,
+	): Promise<PeerSendMode> {
+		const record = await this.readPeerRecord(to);
+		if (record) return record.supported ? "encrypt" : "plain";
+		const toType = this.client.getToType(to);
+		if (toType === LINETypes.enums.MIDType.USER) {
+			try {
+				await this.negotiatePeer(to, signal);
+				return "encrypt";
+			} catch (error) {
+				if (
+					error instanceof InternalError &&
+					((error.type === "Not support E2EE" && error.message === to) ||
+						error.data?.code === "E2EE_RETRY_PLAIN")
+				) {
+					return "plain";
+				}
+				throw error;
+			}
+		}
+		if (
+			toType === LINETypes.enums.MIDType.GROUP ||
+			toType === LINETypes.enums.MIDType.ROOM
+		) {
+			const groupKey = await this.client.storage.get(`e2eeGroupKeys:${to}`);
+			return groupKey ? "encrypt" : "plain";
+		}
+		return "plain";
+	}
+
 	public async getE2EELocalPublicKey(
 		mid: string,
 		keyId?: string | number | undefined,
@@ -255,52 +441,32 @@ export class E2EE {
 		const toType = this.client.getToType(mid);
 
 		if (toType === LINETypes.enums.MIDType.USER) {
+			// Without a key id the caller wants the peer's current key, and
+			// enil's media preflight relies on this asking LINE every time: a
+			// plain media upload sends in the same request, so a stale cached
+			// "unsupported" could never be corrected by the server.
+			if (keyId === undefined) {
+				return (await this.negotiatePeer(mid, signal)).key;
+			}
 			// Cache keys must include the mid: LINE key ids are small
 			// per-account counters (each user's first key is typically 1 or 2),
 			// so a keyId-only cache key collides across contacts and returns
 			// one contact's public key for another — producing wrong ECDH
 			// shared secrets and undecryptable messages.
-			const cacheKey = `e2eePublicKeys:${mid}:${keyId}`;
-			let key: string | undefined = undefined;
-			if (keyId !== undefined) {
-				key = (await abortable(
-					() => this.client.storage.get(cacheKey),
-					signal,
-				)) as string;
-			}
+			const key = (await abortable(
+				() => this.client.storage.get(`e2eePublicKeys:${mid}:${keyId}`),
+				signal,
+			)) as string;
 			signal?.throwIfAborted();
-			let receiverKeyData: LINETypes.E2EENegotiationResult;
-			if (!key) {
-				receiverKeyData = await this.client.talk.negotiateE2EEPublicKey(
-					{ mid },
-					signal,
+			if (key) return Buffer.from(key, "base64");
+			const current = await this.negotiatePeer(mid, signal);
+			if (current.keyId != keyId) {
+				throw new InternalError(
+					"No E2EEKey",
+					`E2EE key id ${keyId} not found on ${mid}, key id should be ${current.keyId}`,
 				);
-				const specVersion = receiverKeyData.specVersion;
-				if (specVersion === -1) {
-					throw new InternalError("Not support E2EE", `${mid}`);
-				}
-				const publicKey = receiverKeyData.publicKey;
-				const receiverKeyId = publicKey.keyId;
-				if (keyId === undefined || receiverKeyId == keyId) {
-					const encodedKey = Buffer.from(publicKey.keyData).toString("base64");
-					key = encodedKey;
-					await abortable(
-						() =>
-							this.client.storage.set(
-								`e2eePublicKeys:${mid}:${receiverKeyId}`,
-								encodedKey,
-							),
-						signal,
-					);
-					signal?.throwIfAborted();
-				} else {
-					throw new InternalError(
-						"No E2EEKey",
-						`E2EE key id ${keyId} not found on ${mid}, key id should be ${receiverKeyId}`,
-					);
-				}
 			}
-			return Buffer.from(key, "base64");
+			return current.key;
 		} else {
 			// `keyId` is the groupKeyId taken from the message envelope; the
 			// signature also allows the string form, so normalise it once.
@@ -818,23 +984,10 @@ export class E2EE {
 
 		if (this.client.getToType(to) === LINETypes.enums.MIDType.USER) {
 			const privateKey = Buffer.from(selfKeyData.privKey, "base64");
-			const receiverKeyData = await this.client.talk
-				.negotiateE2EEPublicKey({
-					mid: to,
-				});
-			specVersion = receiverKeyData.specVersion;
-
-			if (specVersion === -1) {
-				throw new InternalError("Not support E2EE", `${to}`);
-			}
-
-			const publicKey = receiverKeyData.publicKey;
-			receiverKeyId = publicKey.keyId;
-			const receiverKeyDataBuffer = Buffer.from(publicKey.keyData);
-			keyData = this.generateSharedSecret(
-				privateKey,
-				receiverKeyDataBuffer,
-			);
+			const receiver = await this.peerPublicKey(to);
+			specVersion = receiver.specVersion;
+			receiverKeyId = receiver.keyId;
+			keyData = this.generateSharedSecret(privateKey, receiver.key);
 		} else {
 			const groupK =
 				(await this.getE2EELocalPublicKey(to, undefined)) as GroupKey;

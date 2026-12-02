@@ -19,8 +19,8 @@ type Reply = "ok" | string;
 function makeLine(options: {
 	specVersion?: number;
 	sendReplies?: Reply[];
-	/** How LINE answers getLastE2EEGroupSharedKey: a key, or an error code. */
-	groupKey?: "found" | string;
+	/** How LINE answers getLastE2EEGroupSharedKey: a key, no key, or an error code. */
+	groupKey?: "found" | "empty" | string;
 } = {}) {
 	const store = new Map<string, string>();
 	const self = nacl.box.keyPair();
@@ -65,12 +65,13 @@ function makeLine(options: {
 			getLastE2EEGroupSharedKey() {
 				rpc.push("getLastE2EEGroupSharedKey");
 				const answer = options.groupKey;
+				if (answer === "empty") return Promise.resolve(undefined);
 				if (answer === "found") {
 					return Promise.resolve({ keyVersion: 2, groupKeyId: 3 });
 				}
 				if (answer) {
 					return Promise.reject(
-						new InternalError("TalkException", answer, { code: answer }),
+						new InternalError("RequestError", answer, { code: answer }),
 					);
 				}
 				return Promise.reject(new Error("unexpected group key RPC"));
@@ -278,15 +279,33 @@ Deno.test("send: an unknown group is asked for its key before the first send", a
 
 Deno.test("send: a group without a key goes plain once asked, registers none, and is remembered", async () => {
 	const line = makeLine({ groupKey: "NOT_FOUND" });
-	await line.send("r-room");
-	await line.send("r-room");
+	await line.send("c-group");
+	await line.send("c-group");
 	assertEquals(line.rpc, [
 		"getLastE2EEGroupSharedKey",
 		"sendMessage",
 		"sendMessage",
 	]);
 	assertEquals(line.sends[0], { plaintext: true, encrypted: false });
-	assertEquals(line.record("r-room"), { supported: false });
+	assertEquals(line.record("c-group"), { supported: false });
+});
+
+Deno.test("send: a group key answer without a key ends the send", async () => {
+	const line = makeLine({ groupKey: "empty" });
+	const error = await assertRejects(() => line.send("c-group"), InternalError);
+	assertEquals(error.type, "E2EEGroupKey");
+	assert(sendNeverDispatched(error));
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+	assertEquals(line.record("c-group"), undefined);
+});
+
+Deno.test("send: a room is not asked for a group key and starts plain", async () => {
+	const line = makeLine({ groupKey: "NOT_FOUND" });
+	assertEquals(await line.e2ee.peerSendMode("r-room"), "plain");
+	assertEquals(line.rpc, []);
+	assertEquals(line.record("r-room"), undefined);
+	line.store.set("e2eeGroupKeys:r-room", JSON.stringify({ keyId: 3 }));
+	assertEquals(await line.e2ee.peerSendMode("r-room"), "encrypt");
 });
 
 Deno.test("send: any other answer to the group key request ends the send unchanged", async () => {
@@ -372,7 +391,7 @@ Deno.test("send: a restriction on the group key lookup stays unchanged and is ma
 	const line = makeLine({ groupKey: "ABUSE_BLOCK" });
 	const error = await assertRejects(() => line.send("c-group"));
 	assert(error instanceof InternalError);
-	assertEquals(error.type, "TalkException");
+	assertEquals(error.type, "RequestError");
 	assertEquals(error.data.code, "ABUSE_BLOCK");
 	assert(sendNeverDispatched(error));
 	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);

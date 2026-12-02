@@ -401,8 +401,11 @@ export class E2EE {
 	 * (26.14: jg8/c4.f builds the message through kg8/b.a, which calls
 	 * md8/f0.l -> getLastE2EEGroupSharedKey for a group without a local
 	 * record, before TalkServiceClient.m0 sends it). A group without a key is
-	 * remembered as plain. Unlike the app, no key is registered for it here
-	 * (md8/f0.b), and this client has no Letter Sealing switch (md8/c.d).
+	 * remembered as plain until this client unwraps one of its keys. Unlike
+	 * the app, no key is registered for it here (md8/f0.b), and this client
+	 * has no Letter Sealing switch (md8/c.d). A room is not asked: how LINE
+	 * answers this request for a room is unverified, and an unexpected answer
+	 * would end every send to it.
 	 */
 	public async peerSendMode(
 		to: string,
@@ -432,12 +435,18 @@ export class E2EE {
 		) {
 			const groupKey = await this.client.storage.get(`e2eeGroupKeys:${to}`);
 			if (groupKey) return "encrypt";
+			if (toType === LINETypes.enums.MIDType.ROOM) return "plain";
 			try {
 				const shared = await this.client.talk.getLastE2EEGroupSharedKey({
 					keyVersion: 2,
 					chatMid: to,
 				}, signal);
 				if (shared) return "encrypt";
+				// No key and no NOT_FOUND is not an answer that allows plain.
+				throw new InternalError(
+					"E2EEGroupKey",
+					"LINE answered the group key request without a key",
+				);
 			} catch (error) {
 				// Only "this group has no key" allows plain; anything else,
 				// a restriction included, ends the send unchanged.
@@ -448,7 +457,7 @@ export class E2EE {
 					throw error;
 				}
 			}
-			await this.rememberPeerE2EE(to, false);
+			await this.writePeerRecord(to, { supported: false }, signal);
 			return "plain";
 		}
 		return "plain";
@@ -689,6 +698,11 @@ export class E2EE {
 			signal,
 		);
 		signal?.throwIfAborted();
+		// A key from LINE means the group takes encrypted messages, so a record
+		// left by an earlier "no key" answer must not keep its sends plain.
+		// A send that LINE then answers with a plain code records it again.
+		const record = await this.readPeerRecord(mid);
+		if (record && !record.supported) await this.forgetPeerE2EE(mid);
 		return data;
 	}
 	/**

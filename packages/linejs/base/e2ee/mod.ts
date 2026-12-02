@@ -457,7 +457,18 @@ export class E2EE {
 					throw error;
 				}
 			}
-			await this.writePeerRecord(to, { supported: false }, signal);
+			// A message received meanwhile may have unwrapped a key. That
+			// unwrap stores the key, then drops a plain record; this side
+			// writes the record, then looks for a key. In any order one of
+			// the two sees the other, so a stale "no key" cannot stay. The
+			// write ignores the signal so a cancel cannot skip the look.
+			await this.rememberPeerE2EE(to, false);
+			if (await this.client.storage.get(`e2eeGroupKeys:${to}`)) {
+				await this.forgetPeerE2EE(to);
+				signal?.throwIfAborted();
+				return "encrypt";
+			}
+			signal?.throwIfAborted();
 			return "plain";
 		}
 		return "plain";
@@ -693,16 +704,21 @@ export class E2EE {
 		signal?.throwIfAborted();
 		// Consumers that predate the per-keyId slot only know the unsuffixed
 		// one, so keep it pointing at the key used most recently.
-		await abortable(
-			() => this.client.storage.set(`e2eeGroupKeys:${mid}`, key),
-			signal,
-		);
+		try {
+			await abortable(
+				() => this.client.storage.set(`e2eeGroupKeys:${mid}`, key),
+				signal,
+			);
+		} finally {
+			// A key from LINE means the group takes encrypted messages, so a
+			// record left by an earlier "no key" answer must not keep its sends
+			// plain. This runs after the key is stored (peerSendMode relies on
+			// that order) and also on a cancel, which can land the write anyway.
+			// A send that LINE then answers with a plain code records it again.
+			const record = await this.readPeerRecord(mid);
+			if (record && !record.supported) await this.forgetPeerE2EE(mid);
+		}
 		signal?.throwIfAborted();
-		// A key from LINE means the group takes encrypted messages, so a record
-		// left by an earlier "no key" answer must not keep its sends plain.
-		// A send that LINE then answers with a plain code records it again.
-		const record = await this.readPeerRecord(mid);
-		if (record && !record.supported) await this.forgetPeerE2EE(mid);
 		return data;
 	}
 	/**

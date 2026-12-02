@@ -1,4 +1,4 @@
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import { Buffer } from "node:buffer";
 import crypto from "node:crypto";
 import nacl from "tweetnacl";
@@ -483,4 +483,23 @@ Deno.test("group key — a key from LINE keeps an encrypted record", async () =>
 	store.set(`e2eePeer:${GROUP_MID}`, record);
 	await e2ee.getE2EELocalPublicKey(GROUP_MID, undefined);
 	assertEquals(store.get(`e2eePeer:${GROUP_MID}`), record);
+});
+
+Deno.test("group key — a cancel after the key is stored still ends a plain record", async () => {
+	const controller = new AbortController();
+	const { e2ee, store } = makeFixture({
+		served: [9],
+		lastKeyId: 9,
+		onSet: (key, _value, commit) => {
+			commit();
+			if (key === `e2eeGroupKeys:${GROUP_MID}`) controller.abort();
+			return Promise.resolve();
+		},
+	});
+	store.set(`e2eePeer:${GROUP_MID}`, JSON.stringify({ supported: false }));
+	await assertRejects(() =>
+		e2ee.getE2EELocalPublicKey(GROUP_MID, undefined, controller.signal)
+	);
+	assertEquals(store.has(`e2eeGroupKeys:${GROUP_MID}`), true);
+	assertEquals(store.has(`e2eePeer:${GROUP_MID}`), false);
 });

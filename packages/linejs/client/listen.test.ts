@@ -59,6 +59,63 @@ Deno.test("a replacement Talk reader drains the old reader before delivering edi
 	}
 });
 
+Deno.test("a stalled decryption key request times out and releases the replacement reader", async () => {
+	const started = Promise.withResolvers<void>();
+	const delivered = Promise.withResolvers<void>();
+	let aborted = false;
+	const base = new BaseClient({
+		device: "IOSIPAD",
+		fetch: (req) =>
+			new Promise<Response>((_, reject) => {
+				started.resolve();
+				req.signal.addEventListener("abort", () => {
+					aborted = true;
+					reject(req.signal.reason);
+				}, { once: true });
+			}),
+	});
+	base.config.timeout = 50;
+	await base.storage.set(
+		"e2eeKeys:2",
+		JSON.stringify({ keyId: 2, privKey: "", pubKey: "" }),
+	);
+	const client = new Client(base);
+	const first = new AbortController();
+	const next = new AbortController();
+	client.on("event", (event) => {
+		if (event.type === "NOTIFIED_READ_MESSAGE") delivered.resolve();
+	});
+	const deadline = AbortSignal.timeout(2000);
+	const timeout = new Promise<never>((_, reject) =>
+		deadline.addEventListener("abort", () => reject(deadline.reason), {
+			once: true,
+		})
+	);
+	try {
+		client.listen({ talk: true, signal: first.signal });
+		base.push.opStream.enqueue({
+			type: "RECEIVE_MESSAGE",
+			message: {
+				from: "ufixture",
+				to: "uself",
+				toType: "USER",
+				contentType: "NONE",
+				contentMetadata: {},
+				chunks: [0, 0, 0, 1, 2].map((x) => new Uint8Array([0, 0, 0, x])),
+			},
+		} as Operation);
+		await Promise.race([started.promise, timeout]);
+		first.abort();
+		client.listen({ talk: true, signal: next.signal });
+		base.push.opStream.enqueue({ type: "NOTIFIED_READ_MESSAGE" } as Operation);
+		await Promise.race([delivered.promise, timeout]);
+		assertEquals(aborted, true);
+	} finally {
+		first.abort();
+		next.abort();
+	}
+});
+
 Deno.test("a late abort cannot close replacement Talk or Square readers", async () => {
 	const base = new BaseClient({ device: "IOSIPAD" });
 	const client = new Client(base);

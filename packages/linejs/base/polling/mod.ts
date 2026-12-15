@@ -178,7 +178,7 @@ export class Polling {
 					// InitAndRead owns cleanup once entered. The callback may fail first.
 					if (push.conns[0] === conn) push.releaseConn(conn);
 				}
-				if (this.client.authToken) await sleep(4000);
+				if (this.client.authToken) await sleep(push.maintenanceRetryMs || 4000);
 			}
 		} finally {
 			this.#listening = false;

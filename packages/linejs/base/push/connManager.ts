@@ -46,6 +46,11 @@ export class ConnManager {
 	signOnRequests: Record<number, LooseType[]> = {};
 	#lastRequestId = 0;
 	connectionAttempts = 0;
+	#maintenanceRetryMs = 0;
+	/** Remains positive through reconnects and pings until Talk sync succeeds. */
+	get maintenanceRetryMs(): number {
+		return this.#maintenanceRetryMs;
+	}
 	onPingCallback: (id: number) => void;
 	onSignReqResp: Record<number, LooseType> = {};
 	onSignOnResponse: (reqId: number, isFin: boolean, data: Uint8Array) => void;
@@ -263,6 +268,12 @@ export class ConnManager {
 		const error = Object.assign(new Error("push sign-on refused"), {
 			data: { code },
 		});
+		if (retryConnection) {
+			this.#maintenanceRetryMs = Math.min(
+				60_000,
+				this.#maintenanceRetryMs * 2 || 4_000,
+			);
+		}
 		this.log("sign-on failed", { error, retrying: !!retryConnection });
 		void retryConnection?.close();
 		return false;
@@ -386,7 +397,10 @@ export class ConnManager {
 						);
 					}
 					const response = res.success;
-
+					if (response && this.#maintenanceRetryMs) {
+						this.#maintenanceRetryMs = 0;
+						this.log("Talk sync resumed");
+					}
 					this.client.log("sync_result", { res });
 
 					if (

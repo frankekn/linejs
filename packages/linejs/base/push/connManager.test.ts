@@ -98,6 +98,25 @@ Deno.test("maintenance ends the failed Talk stream before a trailing ping", asyn
 	}
 });
 
+Deno.test("only Talk maintenance grows the retry delay, capped at a minute", async () => {
+	const base = new BaseClient({
+		device: "IOSIPAD",
+		fetch: () => new Response(new ReadableStream()),
+	});
+	for (const delay of [4000, 8000, 16000, 32000, 60000, 60000]) {
+		const conn = await base.push.initializeConn();
+		base.push.signOnRequests[1] = [8, "sync", null];
+		const data = base.thrift.writeThrift(
+			[[12, 1, [[8, 1, 33]]]],
+			"sync",
+			TCompactProtocol,
+		);
+		await base.push._OnSignOnResponse(1, true, data);
+		assertEquals(base.push.maintenanceRetryMs, delay);
+		base.push.releaseConn(conn);
+	}
+});
+
 Deno.test("a malformed final sync cannot leave a ping-only connection", async () => {
 	const base = new BaseClient({
 		device: "IOSIPAD",

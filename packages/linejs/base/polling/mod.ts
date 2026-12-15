@@ -19,7 +19,11 @@ function sleep(time: number) {
 export class Polling {
 	sync: SyncData = { talk: { revision: 0, globalRev: 0, individualRev: 0 } };
 	client: BaseClient;
-	islisten: boolean = false;
+	#listening = false;
+	/** Read-only producer state. Close the active connection to request a retry. */
+	get islisten(): boolean {
+		return this.#listening;
+	}
 	listenTarget: number[] = [3, 8];
 
 	constructor(client: BaseClient) {
@@ -154,26 +158,30 @@ export class Polling {
 			cb && cb();
 			return;
 		}
+		this.#listening = true;
+		const push = this.client.push;
 		try {
 			while (this.client.authToken) {
-				this.islisten = true;
+				let conn;
 				try {
-					await this.client.push.initializeConn(1, this.listenTarget);
+					conn = await push.initializeConn(1, this.listenTarget);
 				} catch (error) {
 					this.#reportFailure("LegyPusherError_cannot_init", error);
 					throw error;
 				}
 				try {
 					cb && cb();
-					await this.client.push.InitAndRead(this.listenTarget);
-					await sleep(4000);
+					await push.InitAndRead(this.listenTarget);
 				} catch (error) {
 					this.#reportFailure("LegyPusherError", error);
-					await sleep(4000);
+				} finally {
+					// InitAndRead owns cleanup once entered. The callback may fail first.
+					if (push.conns[0] === conn) push.releaseConn(conn);
 				}
+				if (this.client.authToken) await sleep(4000);
 			}
 		} finally {
-			this.islisten = false;
+			this.#listening = false;
 		}
 	}
 

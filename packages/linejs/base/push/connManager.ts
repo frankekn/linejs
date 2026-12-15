@@ -44,6 +44,8 @@ export class ConnManager {
 	currPingId = 0;
 	subscriptionIds: Record<number, number> = {};
 	signOnRequests: Record<number, LooseType[]> = {};
+	#lastRequestId = 0;
+	connectionAttempts = 0;
 	onPingCallback: (id: number) => void;
 	onSignReqResp: Record<number, LooseType> = {};
 	onSignOnResponse: (reqId: number, isFin: boolean, data: Uint8Array) => void;
@@ -142,11 +144,6 @@ export class ConnManager {
 		initServices = [3, 6, 8, 9, 10],
 	): Promise<Conn> {
 		const _conn = new Conn(this);
-		this.signOnRequests = {};
-		if (state === 1) {
-			this.conns[0] = _conn;
-			this.authToken = this.client.authToken!;
-		}
 		const tosendHeaders: Record<string, string> = this.client.request
 			.getHeader();
 		tosendHeaders["content-type"] = "application/octet-stream";
@@ -155,8 +152,40 @@ export class ConnManager {
 		this.log(`Using \`m=${m}\` on \`/PUSH\``);
 		const host = this.client.request.endpoint;
 		const port = 443;
-		await (_conn.new(host, port, `/PUSH/1/subs?m=${m}`, tosendHeaders));
-		return _conn;
+		if (state === 1) {
+			this.conns[0] = _conn;
+			this.authToken = this.client.authToken!;
+			this.#lastRequestId = 0;
+			this.signOnRequests = {};
+		}
+		this.connectionAttempts++;
+		try {
+			await _conn.new(host, port, `/PUSH/1/subs?m=${m}`, tosendHeaders);
+			return _conn;
+		} catch (error) {
+			this.releaseConn(_conn);
+			throw error;
+		}
+	}
+
+	releaseConn(conn: Conn): void {
+		void conn.close();
+		if (this.conns[0] === conn) {
+			this.conns.shift();
+			this.signOnRequests = {};
+		}
+	}
+
+	// The high bit of a response id is the final-fragment flag. Keep the
+	// sequence independent of the number of outstanding requests.
+	#nextRequestId(): number {
+		for (let i = 0; i < 0x7fff; i++) {
+			this.#lastRequestId = this.#lastRequestId % 0x7fff + 1;
+			if (!(this.#lastRequestId in this.signOnRequests)) {
+				return this.#lastRequestId;
+			}
+		}
+		throw new Error("no free push request id");
 	}
 
 	buildRequest(service: number, data: Uint8Array): Uint8Array {
@@ -176,7 +205,7 @@ export class ConnManager {
 	): Promise<{ payload: Uint8Array<ArrayBuffer>; id: number }> {
 		this.log("buildAndSendSignOnRequest", { serviceType, kwargs });
 		const cl = this.client;
-		const id = Object.keys(this.signOnRequests).length + 1;
+		const id = this.#nextRequestId();
 		const idBuf = new Uint8Array(2);
 		idBuf[0] = (id >> 8) & 0xff;
 		idBuf[1] = id & 0xff;
@@ -208,12 +237,28 @@ export class ConnManager {
 		header[4] = (req.length >> 8) & 0xff;
 		header[5] = req.length & 0xff;
 		header.set(req, 6);
-		this.signOnRequests[id] = [serviceType, methodName, null];
 		this.log(
 			`[H2][PUSH] send sign-on-request. requestId:${id}, service:${serviceType}`,
 		);
-		await conn.writeRequest(2, header);
+		const requests = this.signOnRequests;
+		requests[id] = [serviceType, methodName, null];
+		try {
+			await conn.writeRequest(2, header);
+		} catch (error) {
+			delete requests[id];
+			throw error;
+		}
 		return { payload: header, id };
+	}
+
+	// Surface the code before any retry so the host can halt a restricted
+	// session synchronously. Never forward the raw exception or frame.
+	#signOnFailed(code: unknown): false {
+		const error = Object.assign(new Error("push sign-on refused"), {
+			data: { code },
+		});
+		this.log("sign-on failed", { error });
+		return false;
 	}
 
 	async _OnSignOnResponse(
@@ -227,7 +272,10 @@ export class ConnManager {
 			this.log(`[PUSH] unknown sign-on-response requestId:${reqId}`);
 			return;
 		}
+		if (!isFin) return;
+		const owner = this.conns[0];
 		const entry = this.signOnRequests[reqId];
+		delete this.signOnRequests[reqId];
 		const serviceType: number = entry[0];
 		const methodName: string | undefined = entry[1];
 
@@ -245,8 +293,7 @@ export class ConnManager {
 				// validate resp similarly to Python
 
 				if (resp.e) {
-					this.log(`can't use PUSH for OpenChat:${resp.e.errorCode}`, resp.e);
-					return false;
+					return this.#signOnFailed(resp.e.errorCode);
 				}
 				// use client's helpers to pick values (mirror Python checkAndGetValue)
 
@@ -291,7 +338,7 @@ export class ConnManager {
 				return;
 			} else if ([5, 8].includes(serviceType)) {
 				// Talk: may be sync or fetchOps
-				const _conn = this.conns[0];
+				const _conn = owner;
 				// try to parse TMoreCompact-like response first if available
 				let parsed: ParsedThrift | null = null;
 				let detectedMethod = methodName;
@@ -305,17 +352,14 @@ export class ConnManager {
 					};
 					cl.thrift.rename_data(parsed!);
 
-					if (parsed!.data.e) {
-						this.log("sync error:", parsed!.data.e);
-					}
-				} catch (e) {
-					// ignore and let outer handler manage
-					this.log(`[PUSH] parse error: ${e}`);
-					try {
-						parsed = cl.thrift.readThrift(data, TCompactProtocol);
-					} catch (_) {
-						return false;
-					}
+					if (!parsed!.data.success && !parsed!.data.e) parsed = null;
+				} catch {
+					parsed = null;
+				}
+				if (!parsed) {
+					parsed = cl.thrift.rename_data(
+						cl.thrift.readThrift(data, TCompactProtocol),
+					);
 				}
 
 				if (!detectedMethod && parsed) {
@@ -326,6 +370,7 @@ export class ConnManager {
 					// handle sync response flow
 
 					const res: sync_result = parsed.data;
+					if (res.e) return this.#signOnFailed(res.e.code);
 					const response = res.success;
 
 					this.client.log("sync_result", { res });
@@ -432,8 +477,10 @@ export class ConnManager {
 					`[PUSH] receives invalid sign-on-response frame. requestId:${reqId}, service:${serviceType}`,
 				);
 			}
-		} catch (_e) {
-			return;
+		} catch {
+			// Without a successor sync, pings alone would keep a deaf link alive.
+			if (serviceType === 8 || serviceType === 5) void owner?.close();
+			return false;
 		}
 	}
 
@@ -508,7 +555,7 @@ export class ConnManager {
 				if (oldToken !== newToken && newToken) {
 					this.log("renew push conn for new authToken...");
 					this.authToken = newToken;
-					this.conns[0].close();
+					this.conns[0]?.close();
 				}
 			}).catch((error) => {
 				// Nothing awaits this promise, so a timed-out noop used to
@@ -530,8 +577,15 @@ export class ConnManager {
 		if (!this.conns || this.conns.length === 0) {
 			throw new Error("No valid connections found.");
 		}
-		const _conn = this.conns[0];
+		const conn = this.conns[0];
+		try {
+			await this.#readConnection(conn, initServices);
+		} finally {
+			this.releaseConn(conn);
+		}
+	}
 
+	async #readConnection(_conn: Conn, initServices: number[]) {
 		const FLAG = 0;
 		const statusPayload = new Uint8Array([0, FLAG, this._pingInterval]);
 		await _conn.writeRequest(0, statusPayload);
@@ -574,7 +628,5 @@ export class ConnManager {
 		this.log("CONN start read push.");
 		const readResult = await _conn.read();
 		this.log(`CONN died on PingId=${this.currPingId}`, readResult);
-		const idx = this.conns.indexOf(_conn);
-		if (idx >= 0) this.conns.splice(idx, 1);
 	}
 }

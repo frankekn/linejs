@@ -19,6 +19,11 @@ export class Conn {
 	resStream?: ReadableStream<Uint8Array>;
 	private _lastSendTime = 0;
 	private _closed = false;
+	#settleHeaders!: () => void;
+	#headers = new Promise<void>((resolve) => {
+		this.#settleHeaders = resolve;
+	});
+	#reader?: ReadableStreamDefaultReader<Uint8Array>;
 
 	constructor(manager: ConnManager) {
 		this.manager = manager;
@@ -109,7 +114,15 @@ export class Conn {
 		const fetchFn = this.client.fetchPush ?? this.client.fetch;
 		const bodystream = this.createAsyncReadableStream();
 		const abort = new AbortController();
+		this.reqStream = { ...bodystream, abort };
+		// The peer may wait for the initial frames before returning headers.
+		// Let the writer start after 300ms, but keep waiting for the same fetch.
 		await new Promise<void>((resolve) => {
+			const timer = setTimeout(resolve, 300);
+			this.#headers.then(() => {
+				clearTimeout(timer);
+				resolve();
+			});
 			(async () => {
 				const socket = await fetchFn(`https://${host}${path}`, {
 					method: "POST",
@@ -122,28 +135,20 @@ export class Conn {
 				if (!socket.body) {
 					throw new Error("no body");
 				}
+				if (this._closed) {
+					await socket.body.cancel();
+					return;
+				}
 				this.resStream = socket.body;
-				resolve();
 			})().catch((error) => {
-				// Nothing awaits this IIFE, so a transport failure here used to
-				// surface as an unhandled rejection and take the host process down
-				// with it. Report it the way the pusher reports its other errors
-				// and resolve: `resStream` stays unset, `read()` throws, and the
-				// reconnect loop in packages/linejs/base/polling/mod.ts retries the
-				// connection.
-				resolve();
+				if (abort.signal.aborted && error === abort.signal.reason) return;
 				try {
 					this.client.log("LegyPusherError", { error });
 				} catch {
-					// `log` is user-supplied. Letting it throw would reject this
-					// handler and put back the unhandled rejection it exists to
-					// prevent, so a broken listener is swallowed here; resolve()
-					// has already run, so the connect race settles either way.
+					// A user log listener must not reject this background task.
 				}
-			});
-			setTimeout(resolve, 300);
+			}).finally(this.#settleHeaders);
 		});
-		this.reqStream = { ...bodystream, abort };
 	}
 
 	async writeByte(data: Uint8Array) {
@@ -155,6 +160,7 @@ export class Conn {
 				throw new Error("no reqStream");
 			}
 		}
+		if (this._closed) throw new Error("push connection closed");
 		this.manager.log("writeByte", data);
 		this.reqStream.enqueue(data);
 	}
@@ -165,17 +171,31 @@ export class Conn {
 	}
 
 	async read() {
-		if (!this.resStream) {
-			await new Promise<void>((resolve) => {
-				setTimeout(resolve, 500);
-			});
-			if (!this.resStream) {
-				throw new Error("no resStream");
+		if (!this.resStream && !this._closed) {
+			// Bound custom transports that have no header timeout of their own.
+			const timer = setTimeout(
+				() => void this.close(),
+				this.client.config.timeout,
+			);
+			try {
+				await this.#headers;
+			} finally {
+				clearTimeout(timer);
 			}
 		}
-		for await (const chunk of this.resStream) {
-			this.manager.log("readByte", chunk);
-			this.onDataReceived(chunk);
+		if (!this.resStream) throw new Error("no resStream");
+		if (this._closed) return;
+		const reader = this.#reader = this.resStream.getReader();
+		try {
+			while (!this._closed) {
+				const { value, done } = await reader.read();
+				if (done || this._closed) break;
+				this.manager.log("readByte", value);
+				this.onDataReceived(value);
+			}
+		} finally {
+			reader.releaseLock();
+			this.#reader = undefined;
 		}
 	}
 
@@ -196,6 +216,8 @@ export class Conn {
 	}
 
 	onDataReceived(data: Uint8Array): void {
+		// An earlier frame in this chunk may have triggered a restriction halt.
+		if (this._closed) return;
 		if (this.isNotFinished) {
 			const concat = new Uint8Array(this.cacheData.length + data.length);
 			concat.set(this.cacheData);
@@ -318,13 +340,19 @@ export class Conn {
 	}
 
 	async close() {
-		await 0;
+		if (this._closed) return;
 		this._closed = true;
+		this.#settleHeaders();
+		this.reqStream?.abort.abort();
 		try {
 			this.reqStream?.close();
-			this.reqStream?.abort.abort();
-		} catch (_e) {
-			// ignore
+		} catch {
+			// The transport may already have cancelled the upload.
+		}
+		try {
+			await (this.#reader ?? this.resStream)?.cancel();
+		} catch {
+			// An aborted fetch may already have errored the response body.
 		}
 	}
 }

@@ -1,10 +1,10 @@
-import { assert, assertEquals, assertInstanceOf } from "@std/assert";
+import {
+	assert,
+	assertEquals,
+	assertInstanceOf,
+	assertRejects,
+} from "@std/assert";
 import { Conn } from "./conn.ts";
-
-// `Conn.new` races the connect against a 300 ms fallback timer that stays
-// armed even once the connect has settled. Waiting it out keeps the default
-// op sanitizer from reporting it as a leak.
-const CONNECT_FALLBACK_MS = 350;
 
 function stubManager(
 	fetch: () => Promise<Response>,
@@ -13,6 +13,7 @@ function stubManager(
 	const logs: { type: string; data: Record<string, unknown> }[] = [];
 	const manager = {
 		client: {
+			config: { timeout: 3000 },
 			fetch,
 			log(type: string, data: Record<string, unknown>) {
 				logs.push({ type, data });
@@ -24,9 +25,59 @@ function stubManager(
 	return { manager, logs };
 }
 
-function settleFallbackTimer(): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, CONNECT_FALLBACK_MS));
-}
+Deno.test("push waits for headers beyond the old read deadline", async () => {
+	const headers = Promise.withResolvers<Response>();
+	const { manager } = stubManager(() => headers.promise);
+	const conn = new Conn(manager as never);
+	await conn.new("example.invalid", 443, "/PUSH");
+	const chunks: Uint8Array[] = [];
+	conn.onDataReceived = (data) => chunks.push(data);
+	const read = conn.read();
+	const bytes = new Uint8Array([1, 2, 3]);
+	const timer = setTimeout(() => headers.resolve(new Response(bytes)), 600);
+	try {
+		await read;
+		assertEquals(chunks, [bytes]);
+	} finally {
+		clearTimeout(timer);
+		await conn.close();
+	}
+});
+
+Deno.test("timeout aborts a pending fetch and cancels a late response", async () => {
+	const headers = Promise.withResolvers<Response>();
+	const { manager } = stubManager(() => headers.promise);
+	manager.client.config.timeout = 10;
+	const conn = new Conn(manager as never);
+	await conn.new("example.invalid", 443, "/PUSH");
+	await assertRejects(() => conn.read(), Error, "no resStream");
+	assert(conn.reqStream?.abort.signal.aborted);
+	const cancelled = Promise.withResolvers<void>();
+	headers.resolve(
+		new Response(new ReadableStream({ cancel: cancelled.resolve })),
+	);
+	await cancelled.promise;
+	assertEquals(conn.resStream, undefined);
+});
+
+Deno.test("closing wakes a blocked reader and cancels the body once", async () => {
+	let cancelled = 0;
+	const body = new ReadableStream<Uint8Array>({
+		cancel() {
+			cancelled++;
+		},
+	});
+	const { manager } = stubManager(() => Promise.resolve(new Response(body)));
+	const conn = new Conn(manager as never);
+	await conn.new("example.invalid", 443, "/PUSH");
+	const read = conn.read();
+	assert(body.locked);
+	await conn.close();
+	await conn.close();
+	await read;
+	assert(!body.locked);
+	assertEquals(cancelled, 1);
+});
 
 // A transport failure used to reject the floating IIFE inside `new`, which
 // nobody awaited: Deno tore the whole process down with "Uncaught (in
@@ -46,7 +97,6 @@ Deno.test("Conn.new reports a transport failure instead of crashing", async () =
 	// `reqStream` is still handed back so the caller can shut the conn down.
 	assert(conn.reqStream);
 	await conn.close();
-	await settleFallbackTimer();
 });
 
 // `log` is a user-supplied listener, so it can throw. Reporting the error
@@ -69,7 +119,6 @@ Deno.test("Conn.new survives a log listener that throws", async () => {
 	assertInstanceOf(logs[0].data.error, TypeError);
 	assert(conn.reqStream);
 	await conn.close();
-	await settleFallbackTimer();
 });
 
 Deno.test("Conn.new reports a response without a body", async () => {
@@ -85,7 +134,6 @@ Deno.test("Conn.new reports a response without a body", async () => {
 	assertInstanceOf(logs[0].data.error, Error);
 	assertEquals((logs[0].data.error as Error).message, "no body");
 	await conn.close();
-	await settleFallbackTimer();
 });
 
 Deno.test("Conn.new keeps the response stream on success", async () => {
@@ -100,5 +148,4 @@ Deno.test("Conn.new keeps the response stream on success", async () => {
 	assertEquals(logs, []);
 	await conn.resStream.cancel();
 	await conn.close();
-	await settleFallbackTimer();
 });

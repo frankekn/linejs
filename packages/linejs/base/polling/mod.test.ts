@@ -45,6 +45,28 @@ Deno.test("_listenTalkEvents sleeps between polls and honors abort", async () =>
 	assert(elapsed >= 100, `loop ended too early (${elapsed}ms)`);
 });
 
+Deno.test("one producer owns a pending handshake and releases it on read failure", async () => {
+	const headers = Promise.withResolvers<Response>();
+	const base = new BaseClient({
+		device: "IOSIPAD",
+		fetch: () => headers.promise,
+	});
+	base.authToken = "fixture";
+	const polling = base.poll;
+	const loop = polling.initLegyPusher();
+	const conn = base.push.conns[0];
+	await polling.initLegyPusher();
+	assertEquals(base.push.connectionAttempts, 1);
+	assertEquals(polling.islisten, true);
+	base.authToken = undefined;
+	headers.reject(new Error("offline"));
+	await loop;
+	assert(conn.reqStream?.abort.signal.aborted);
+	assertEquals(base.push.conns, []);
+	assertEquals(base.push.signOnRequests, {});
+	assertEquals(polling.islisten, false);
+});
+
 Deno.test("failed pusher initialization resets listening state for retry", async () => {
 	const failure = new Error("connection failed");
 	const base = new BaseClient({ device: "IOSIPAD" });

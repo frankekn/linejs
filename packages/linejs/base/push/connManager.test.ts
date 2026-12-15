@@ -1,5 +1,84 @@
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
+import { BaseClient } from "../core/mod.ts";
+import { Conn } from "./conn.ts";
 import { ConnManager } from "./connManager.ts";
+
+Deno.test("completed syncs retain only pending ids, including across wrap", async () => {
+	const success = {
+		data: { success: { operationResponse: { operations: [] } } },
+	};
+	const manager = new ConnManager({
+		log() {},
+		emit() {},
+		poll: { sync: { talk: {} } },
+		thrift: {
+			writeThrift: () => new Uint8Array(),
+			readThrift: () => success,
+			rename_data(parsed: typeof success) {
+				parsed.data = success.data;
+			},
+		},
+	} as never);
+	const conn = new Conn(manager);
+	manager.conns.push(conn);
+	conn.writeRequest = () => Promise.resolve();
+	const start = () =>
+		manager.buildAndSendSignOnRequest(conn, 8, { request: { count: 100 } });
+	const { id } = await start();
+	await manager._OnSignOnResponse(id, false, new Uint8Array());
+	await start();
+	// Leave id 1 outstanding. A finished response schedules one successor.
+	for (let i = 2; i <= 0x7fff; i++) {
+		await manager._OnSignOnResponse(i, true, new Uint8Array());
+		if (i === 100 || i === 2000) {
+			assertEquals(Object.keys(manager.signOnRequests), ["1", String(i + 1)]);
+		}
+	}
+	assertEquals(Object.keys(manager.signOnRequests), ["1", "2"]);
+	conn.writeRequest = () => Promise.reject(new Error("write failed"));
+	await assertRejects(start, Error, "write failed");
+	assertEquals(Object.keys(manager.signOnRequests), ["1", "2"]);
+	manager.releaseConn(conn);
+	assertEquals(manager.signOnRequests, {});
+});
+
+for (const failure of [false, true]) {
+	Deno.test(`direct InitAndRead releases both streams (failure=${failure})`, async () => {
+		const body = new ReadableStream<Uint8Array>({
+			start(c) {
+				if (failure) c.error(new Error("read failed"));
+				else c.close();
+			},
+		});
+		const base = new BaseClient({
+			device: "IOSIPAD",
+			fetch: () => new Response(body),
+		});
+		const conn = await base.push.initializeConn();
+		if (failure) {
+			await assertRejects(
+				() => base.push.InitAndRead([8]),
+				Error,
+				"read failed",
+			);
+		} else await base.push.InitAndRead([8]);
+		assertEquals(conn.reqStream?.abort.signal.aborted, true);
+		assertEquals(base.push.conns.length, 0);
+		assertEquals(base.push.signOnRequests, {});
+	});
+}
+
+Deno.test("a malformed final sync cannot leave a ping-only connection", async () => {
+	const base = new BaseClient({
+		device: "IOSIPAD",
+		fetch: () => new Response(new ReadableStream()),
+	});
+	const conn = await base.push.initializeConn();
+	base.push.signOnRequests[1] = [8, "sync", null];
+	await base.push._OnSignOnResponse(1, true, new Uint8Array([0]));
+	assertEquals(conn.reqStream?.abort.signal.aborted, true);
+	assertEquals(base.push.signOnRequests, {});
+});
 
 interface LogEntry {
 	type: string;

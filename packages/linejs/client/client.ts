@@ -90,6 +90,7 @@ function isApiNotCapable(e: unknown): boolean {
 
 export class Client extends TypedEventEmitter<ClientEvents> {
 	readonly base: BaseClient;
+	#talkReader?: Promise<void>;
 	#liff?: LiffClient;
 	constructor(base: BaseClient) {
 		super();
@@ -130,10 +131,7 @@ export class Client extends TypedEventEmitter<ClientEvents> {
 	): void {
 		const polling = this.base.createPolling();
 		const signal = opts.signal;
-		signal && signal.addEventListener("abort", () => {
-			this.base.push.opStream.close();
-			this.base.push.sqStream.close();
-		});
+		if (signal?.aborted) return;
 		// Nothing awaits the loops below, so a throw from the event stream, from
 		// decryptE2EEMessage or from one of the user's own listeners used to
 		// surface as an unhandled rejection and take the host process down.
@@ -149,10 +147,15 @@ export class Client extends TypedEventEmitter<ClientEvents> {
 			}
 		};
 		if (opts.talk) {
-			(async () => {
-				for await (
-					const event of polling.listenTalkEvents()
-				) {
+			// close() drains buffered events and does not interrupt decryption.
+			// Attach the next stream now so it can buffer incoming operations,
+			// but publish them only after the previous reader has finished.
+			const previous = this.#talkReader;
+			if (previous) this.base.push.opStream.close();
+			const reader = (async () => {
+				const stream = polling.listenTalkEvents();
+				if (previous) await previous;
+				for await (const event of stream) {
 					try {
 						this.emit("event", event);
 						if (
@@ -198,12 +201,20 @@ export class Client extends TypedEventEmitter<ClientEvents> {
 					}
 				}
 			})().catch(reportListenFailure);
+			this.#talkReader = reader;
+			signal?.addEventListener("abort", () => {
+				if (this.#talkReader === reader) this.base.push.opStream.close();
+			}, { once: true });
 		}
 		if (opts.square) {
 			(async () => {
-				for await (
-					const event of polling.listenSquareEvents()
-				) {
+				const writer = this.base.push.sqStream;
+				if (writer.stream?.locked) writer.close();
+				const stream = polling.listenSquareEvents();
+				signal?.addEventListener("abort", () => {
+					if (writer.stream === stream) writer.close();
+				}, { once: true });
+				for await (const event of stream) {
 					try {
 						this.emit("square:event", event);
 						if (event.type === "NOTIFICATION_MESSAGE") {
@@ -318,7 +329,9 @@ export class Client extends TypedEventEmitter<ClientEvents> {
 			const out: User[] = [];
 			for (const mids of batches) {
 				const res = await this.base.relation.getContactsV3({ mids });
-				out.push(...res.responses.map((raw) => new User({ client: this, raw })));
+				out.push(
+					...res.responses.map((raw) => new User({ client: this, raw })),
+				);
 			}
 			return out;
 		} catch (e) {

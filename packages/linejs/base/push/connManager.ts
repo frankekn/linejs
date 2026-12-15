@@ -99,14 +99,20 @@ export class ConnManager {
 			stream,
 			enqueue(chunk: T) {
 				const data = chunk;
-				if (controller && (controller.desiredSize ?? 0) > 0) {
+				if (controller && !chunks.length && (controller.desiredSize ?? 0) > 0) {
 					controller.enqueue(data);
 				} else {
 					chunks.push(data);
 				}
 			},
 			close() {
-				controller?.close();
+				// close() drains only the stream's own queue. Move overflow to
+				// its original reader before a replacement can pull those events.
+				if (controller) {
+					for (const chunk of chunks) controller.enqueue(chunk);
+					chunks.length = 0;
+					controller.close();
+				}
 				controller = null;
 				this.renew();
 			},
@@ -253,11 +259,12 @@ export class ConnManager {
 
 	// Surface the code before any retry so the host can halt a restricted
 	// session synchronously. Never forward the raw exception or frame.
-	#signOnFailed(code: unknown): false {
+	#signOnFailed(code: unknown, retryConnection?: Conn): false {
 		const error = Object.assign(new Error("push sign-on refused"), {
 			data: { code },
 		});
-		this.log("sign-on failed", { error });
+		this.log("sign-on failed", { error, retrying: !!retryConnection });
+		void retryConnection?.close();
 		return false;
 	}
 
@@ -370,7 +377,14 @@ export class ConnManager {
 					// handle sync response flow
 
 					const res: sync_result = parsed.data;
-					if (res.e) return this.#signOnFailed(res.e.code);
+					if (res.e) {
+						// Maintenance leaves no successor sync. End this stream so
+						// the existing producer retries after its usual delay.
+						return this.#signOnFailed(
+							res.e.code,
+							res.e.code === "MAINTENANCE_ERROR" ? owner : undefined,
+						);
+					}
 					const response = res.success;
 
 					this.client.log("sync_result", { res });

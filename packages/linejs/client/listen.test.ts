@@ -1,5 +1,86 @@
 import { assertEquals, assertInstanceOf } from "@std/assert";
+import { BaseClient } from "../base/core/mod.ts";
+import type { Operation, SquareEvent } from "@frankekn/linejs-types";
 import { Client } from "./client.ts";
+
+Deno.test("a replacement Talk reader drains the old reader before delivering edits", async () => {
+	const base = new BaseClient({ device: "IOSIPAD" });
+	const client = new Client(base);
+	const first = new AbortController();
+	const next = new AbortController();
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const done = Promise.withResolvers<void>();
+	const seen: string[] = [];
+	const queued = Array.from({ length: 205 }, (_, i) => String(i));
+	let firstDecrypt = true;
+	base.e2ee.decryptE2EEMessage = async (message) => {
+		if (firstDecrypt) {
+			firstDecrypt = false;
+			started.resolve();
+			await release.promise;
+		}
+		return message;
+	};
+	client.on("message", () => seen.push("original"));
+	client.on("message:edit", () => seen.push("edit"));
+	client.on("event", (event) => {
+		if (event.type === "NOTIFIED_READ_MESSAGE") seen.push(event.param1);
+		if (event.type === "NOTIFIED_ADD_CONTACT") done.resolve();
+	});
+	try {
+		client.listen({ talk: true, signal: first.signal });
+		base.push.opStream.enqueue(
+			{ type: "RECEIVE_MESSAGE", message: { id: "1" } } as Operation,
+		);
+		await started.promise;
+		// Cross the stream's high-water mark while decryption holds the reader.
+		for (const param1 of queued) {
+			base.push.opStream.enqueue(
+				{ type: "NOTIFIED_READ_MESSAGE", param1 } as Operation,
+			);
+		}
+		first.abort();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		client.listen({ talk: true, signal: next.signal });
+		base.push.opStream.enqueue(
+			{ type: "NOTIFIED_EDIT_MESSAGE", message: { id: "1" } } as Operation,
+		);
+		base.push.opStream.enqueue({ type: "NOTIFIED_ADD_CONTACT" } as Operation);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assertEquals(seen, []);
+		release.resolve();
+		await done.promise;
+		assertEquals(seen, ["original", ...queued, "edit"]);
+	} finally {
+		release.resolve();
+		first.abort();
+		next.abort();
+	}
+});
+
+Deno.test("a late abort cannot close replacement Talk or Square readers", async () => {
+	const base = new BaseClient({ device: "IOSIPAD" });
+	const client = new Client(base);
+	const first = new AbortController();
+	const next = new AbortController();
+	const received: string[] = [];
+	client.on("event", () => received.push("talk"));
+	client.on("square:event", () => received.push("square"));
+	client.listen({ talk: true, square: true, signal: first.signal });
+	client.listen({ talk: true, square: true, signal: next.signal });
+	try {
+		first.abort();
+		base.push.opStream.enqueue({ type: "NOTIFIED_READ_MESSAGE" } as Operation);
+		base.push.sqStream.enqueue(
+			{ type: "NOTIFIED_JOIN_SQUARE_CHAT" } as SquareEvent,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assertEquals(received.sort(), ["square", "talk"]);
+	} finally {
+		next.abort();
+	}
+});
 
 interface LogEntry {
 	type: string;

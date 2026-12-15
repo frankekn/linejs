@@ -1,4 +1,5 @@
 import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
+import { TCompactProtocol } from "thrift";
 import { BaseClient } from "../core/mod.ts";
 import { Conn } from "./conn.ts";
 import { ConnManager } from "./connManager.ts";
@@ -67,6 +68,35 @@ for (const failure of [false, true]) {
 		assertEquals(base.push.signOnRequests, {});
 	});
 }
+
+Deno.test("maintenance ends the failed Talk stream before a trailing ping", async () => {
+	const base = new BaseClient({
+		device: "IOSIPAD",
+		fetch: () => new Response(new ReadableStream()),
+	});
+	const conn = await base.push.initializeConn();
+	try {
+		const { id } = await base.push.buildAndSendSignOnRequest(conn, 8, {
+			request: { count: 100 },
+		});
+		const result = base.thrift.writeThrift(
+			[[12, 1, [[8, 1, 33]]]],
+			"sync",
+			TCompactProtocol,
+		);
+		const failure = base.push.buildRequest(
+			3,
+			new Uint8Array([0x80, id, ...result]),
+		);
+		const ping = base.push.buildRequest(1, new Uint8Array([2, 0, 1]));
+		conn.onDataReceived(new Uint8Array([...failure, ...ping]));
+		assertEquals(conn.reqStream?.abort.signal.aborted, true);
+		assertEquals(base.push.currPingId, 0);
+		assertEquals(base.push.signOnRequests, {});
+	} finally {
+		base.push.releaseConn(conn);
+	}
+});
 
 Deno.test("a malformed final sync cannot leave a ping-only connection", async () => {
 	const base = new BaseClient({

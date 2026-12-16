@@ -187,22 +187,31 @@ export class Polling {
 						const errObj = error as {
 							name?: unknown;
 							message?: unknown;
-							data?: { code?: unknown };
+							data?: {
+								code?: unknown;
+								errorCode?: unknown;
+								e?: { code?: unknown; errorCode?: unknown };
+								accessTokenRefreshException?: { errorCode?: unknown };
+							};
 						} | null;
+						const errorCode = errObj?.data?.errorCode ??
+							errObj?.data?.accessTokenRefreshException?.errorCode ??
+							errObj?.data?.e?.errorCode;
 						const text = `${String(errObj?.name ?? "")} ${
 							String(errObj?.message ?? "")
-						} ${String(errObj?.data?.code ?? "")}`;
+						} ${String(errObj?.data?.code ?? "")} ${String(errorCode ?? "")}`;
 						if (/\b(ABUSE_BLOCK|BANNED|EXCESSIVE_ACCESS)\b/.test(text)) {
 							break;
 						}
 						if (
-							/\b(RefreshError|NOT_AUTHORIZED_DEVICE|AUTHENTICATION_FAILED|V3_TOKEN_CLIENT_LOGGED_OUT)\b/
-								.test(text)
+							/\b(RefreshError|NOT_AUTHORIZED_DEVICE|AUTHENTICATION_FAILED|V3_TOKEN_CLIENT_LOGGED_OUT|INVALID_REQUEST)\b/
+								.test(text) ||
+							errorCode === 1000
 						) {
 							if (!tokenAtSignOn || this.client.authToken === tokenAtSignOn) {
 								delete this.client.authToken;
+								break;
 							}
-							break;
 						}
 					}
 				}

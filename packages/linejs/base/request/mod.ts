@@ -48,6 +48,7 @@ export class RequestClient {
 		"/api/v3p/rs": "TalkException",
 		"/api/v4p/rs": "TalkException",
 		"/api/v3/TalkService.do": "TalkException",
+		"/EXT/auth/tokenrefresh/v1": "AccessTokenRefreshException",
 	};
 
 	constructor(client: BaseClient) {

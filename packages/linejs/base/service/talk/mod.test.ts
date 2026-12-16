@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import { BaseClient, InternalError } from "../../core/mod.ts";
+import { writeCompactI32, writeCompactI64 } from "./compact.ts";
 import {
 	type NestedArray,
 	Protocols,
@@ -264,4 +265,45 @@ Deno.test("sequence allocation recovers from failed persistence without reusing 
 		talk: 2,
 		square: 1,
 	});
+});
+
+Deno.test("compact send passes pre-request authToken to tryRefreshToken on code 119", async () => {
+	const refreshTokensSeen: Array<string | undefined> = [];
+	const authHeaders: Array<string | null> = [];
+	let sends = 0;
+	const base: BaseClient = new BaseClient({
+		device: "IOSIPAD",
+		fetch: (req: Request): Promise<Response> => {
+			authHeaders.push(req.headers.get("x-line-access"));
+			sends++;
+			if (sends === 1) {
+				// Concurrent refresh rotates authToken while this request is in flight.
+				base.authToken = "at-rotated";
+				const body: number[] = [2];
+				writeCompactI32(body, 119);
+				return Promise.resolve(new Response(Uint8Array.from(body)));
+			}
+			const ok: number[] = [1];
+			writeCompactI32(ok, 0);
+			writeCompactI64(ok, 99n);
+			writeCompactI64(ok, 1710000000000n);
+			return Promise.resolve(new Response(Uint8Array.from(ok)));
+		},
+	});
+	base.authToken = "at-initial";
+	await base.storage.set("refreshToken", "rt-1");
+	const origTryRefresh = base.auth.tryRefreshToken.bind(base.auth);
+	base.auth.tryRefreshToken = (signal, failedAuthToken) => {
+		refreshTokensSeen.push(failedAuthToken);
+		return origTryRefresh(signal, failedAuthToken);
+	};
+
+	const result = await base.talk.sendCompactPlainMessage({
+		to: "u" + "00".repeat(16),
+		text: "hi",
+	});
+	assertEquals(result.messageId, 99n);
+	assertEquals(sends, 2);
+	assertEquals(refreshTokensSeen, ["at-initial"]);
+	assertEquals(authHeaders, ["at-initial", "at-rotated"]);
 });

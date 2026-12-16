@@ -4,7 +4,7 @@ import {
 	assertRejects,
 	assertStrictEquals,
 } from "@std/assert";
-import { BaseClient } from "../core/mod.ts";
+import { BaseClient, InternalError } from "../core/mod.ts";
 import { Polling } from "./mod.ts";
 
 // A response without `operationResponse.operations` used to hit an early
@@ -197,4 +197,108 @@ Deno.test("shared pusher failure rejects both streams even when logging throws",
 		talk.releaseLock();
 		square.releaseLock();
 	}
+});
+
+Deno.test("initLegyPusher stops and clears unrotated authToken on AccessTokenRefreshException INVALID_REQUEST", async () => {
+	for (
+		const error of [
+			new InternalError("RequestError", "refresh rejected", {
+				accessTokenRefreshException: { errorCode: "INVALID_REQUEST" },
+			}),
+			new InternalError("RequestError", "refresh rejected", {
+				errorCode: 1000,
+			}),
+		]
+	) {
+		const base = new BaseClient({ device: "IOSIPAD" });
+		base.authToken = "expired-at";
+		let conns = 0;
+		const reports: string[] = [];
+		base.on("log", ({ type }) => reports.push(type));
+		base.push.initializeConn = () => {
+			conns++;
+			base.push.authToken = base.authToken ?? null;
+			return Promise.resolve({} as never);
+		};
+		base.push.InitAndRead = () => Promise.resolve();
+		base.push.releaseConn = () => {};
+		base.push.consumeTokenRefresh = () => true;
+		Object.defineProperty(base.push, "maintenanceRetryMs", {
+			get: () => 5,
+			configurable: true,
+		});
+		base.auth.tryRefreshToken = () => Promise.reject(error);
+
+		await new Polling(base).initLegyPusher();
+		assertEquals(conns, 1);
+		assertEquals(base.authToken, undefined);
+		assertEquals(reports.includes("LegyPusherError_refresh"), true);
+	}
+});
+
+Deno.test("initLegyPusher does not clear rotated authToken on AccessTokenRefreshException INVALID_REQUEST", async () => {
+	const base = new BaseClient({ device: "IOSIPAD" });
+	base.authToken = "at-at-signon";
+	let conns = 0;
+	let tokenAtReconnect: string | undefined;
+	base.push.initializeConn = () => {
+		conns++;
+		base.push.authToken = base.authToken ?? null;
+		return Promise.resolve({} as never);
+	};
+	base.push.InitAndRead = () => {
+		if (conns === 2) {
+			tokenAtReconnect = base.authToken;
+			base.authToken = undefined;
+		}
+		return Promise.resolve();
+	};
+	base.push.releaseConn = () => {};
+	base.push.consumeTokenRefresh = () => conns === 1;
+	Object.defineProperty(base.push, "maintenanceRetryMs", {
+		get: () => 5,
+		configurable: true,
+	});
+	base.auth.tryRefreshToken = () => {
+		base.authToken = "at-rotated";
+		return Promise.reject(
+			new InternalError("RequestError", "refresh rejected", {
+				accessTokenRefreshException: { errorCode: "INVALID_REQUEST" },
+			}),
+		);
+	};
+
+	await new Polling(base).initLegyPusher();
+	assertEquals(conns, 2);
+	assertEquals(tokenAtReconnect, "at-rotated");
+});
+
+Deno.test("initLegyPusher preserves authToken and retries on AccessTokenRefreshException RETRY_REQUIRED", async () => {
+	const base = new BaseClient({ device: "IOSIPAD" });
+	base.authToken = "valid-at";
+	let conns = 0;
+	base.push.initializeConn = () => {
+		conns++;
+		base.push.authToken = base.authToken ?? null;
+		return Promise.resolve({} as never);
+	};
+	base.push.InitAndRead = () => {
+		if (conns === 2) base.authToken = undefined;
+		return Promise.resolve();
+	};
+	base.push.releaseConn = () => {};
+	base.push.consumeTokenRefresh = () => conns === 1;
+	Object.defineProperty(base.push, "maintenanceRetryMs", {
+		get: () => 5,
+		configurable: true,
+	});
+	base.auth.tryRefreshToken = () =>
+		Promise.reject(
+			new InternalError("RequestError", "try later", {
+				accessTokenRefreshException: { errorCode: "RETRY_REQUIRED" },
+			}),
+		);
+
+	await new Polling(base).initLegyPusher();
+	assertEquals(conns, 2);
 });

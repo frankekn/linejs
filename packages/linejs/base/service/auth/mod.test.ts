@@ -1,4 +1,7 @@
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
+import { BaseClient, InternalError } from "../../core/mod.ts";
+import { Protocols } from "../../thrift/mod.ts";
+import { writeThrift } from "../../thrift/readwrite/write.ts";
 import { AuthService } from "./mod.ts";
 
 function makeStubClient(rotated: boolean) {
@@ -312,3 +315,46 @@ Deno.test("waiter resolves without duplicate refresh if leader aborts after pers
 	assertEquals(calls, 1);
 	assertEquals(client.authToken, "at-new");
 });
+
+for (
+	const [code, expected] of [
+		[1000, "INVALID_REQUEST"],
+		[1001, "RETRY_REQUIRED"],
+	] as const
+) {
+	Deno.test(`/EXT/auth/tokenrefresh/v1 decodes AccessTokenRefreshException ${expected}`, async () => {
+		const body = writeThrift(
+			[[12, 1, [[8, 1, code]]]],
+			"refresh",
+			Protocols[4],
+		);
+		const base = new BaseClient({
+			device: "IOSIPAD",
+			fetch: () => Promise.resolve(new Response(Uint8Array.from(body))),
+		});
+
+		const parsedErr = await assertRejects(
+			() => base.auth.refresh({ request: { refreshToken: "rt" } }),
+			InternalError,
+		);
+		assertEquals(parsedErr.data, {
+			accessTokenRefreshException: { errorCode: expected },
+		});
+
+		const exceptionTypeErr = await assertRejects(
+			() =>
+				base.request.request(
+					[[12, 1, [[11, 2, "rt"]]]],
+					"refresh",
+					4,
+					"RefreshAccessTokenResponse",
+					"/EXT/auth/tokenrefresh/v1",
+				),
+			InternalError,
+		);
+		assertEquals(
+			exceptionTypeErr.data,
+			{ errorCode: expected },
+		);
+	});
+}

@@ -347,6 +347,7 @@ export class TalkService implements BaseService {
 				"Request aborted: client has been disabled (logged out)",
 			);
 		}
+		const requestAuthToken = this.client.authToken;
 		const headers = {
 			...this.client.request.getHeader("POST"),
 			"x-lai": String(seqId),
@@ -392,7 +393,7 @@ export class TalkService implements BaseService {
 				!isRetry &&
 				await this.client.storage.get("refreshToken")
 			) {
-				await this.client.auth.tryRefreshToken();
+				await this.client.auth.tryRefreshToken(undefined, requestAuthToken);
 				return await this.#requestCompactMessage(path, seqId, body, true);
 			}
 			throw error;

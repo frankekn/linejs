@@ -7755,7 +7755,7 @@ export interface AddProductToSubscriptionSlotResponse {
 export interface AddThemeToSubscriptionSlotRequest {
 	productId: string;
 	currentlyAppliedProductId: string;
-	subscriptionService: any;
+	subscriptionService: number;
 }
 
 export interface AddThemeToSubscriptionSlotResponse {
@@ -10538,7 +10538,7 @@ export interface GetStudentInformationResponse {
 }
 
 export interface GetSubscriptionPlansRequest {
-	subscriptionService: any;
+	subscriptionService: number;
 	storeCode: Ob1_K1;
 }
 
@@ -14548,7 +14548,7 @@ export interface SticonSummary {
 }
 
 export interface StopBundleSubscriptionRequest {
-	subscriptionService: any;
+	subscriptionService: number;
 	storeCode: Ob1_K1;
 }
 

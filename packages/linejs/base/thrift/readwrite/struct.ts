@@ -739,6 +739,7 @@ export function AddThemeToSubscriptionSlotRequest(
 		: [
 				[11, 1, param.productId],
 				[11, 2, param.currentlyAppliedProductId],
+				[8, 3, param.subscriptionService],
 			];
 }
 export function Pb1_A4(param?: PartialDeep<LINETypes.Pb1_A4> | undefined): NestedArray {
@@ -4664,7 +4665,12 @@ export function Ob1_K1(
 export function GetSubscriptionPlansRequest(
 	param?: PartialDeep<LINETypes.GetSubscriptionPlansRequest> | undefined,
 ): NestedArray {
-	return typeof param === "undefined" ? [] : [, [8, 2, Ob1_K1(param.storeCode)]];
+	return typeof param === "undefined"
+		? []
+		: [
+				[8, 1, param.subscriptionService],
+				[8, 2, Ob1_K1(param.storeCode)],
+			];
 }
 export function Ob1_C12618e0(param?: PartialDeep<LINETypes.Ob1_C12618e0> | undefined): NestedArray {
 	return typeof param === "undefined"
@@ -5549,7 +5555,12 @@ export function SIMInfo(param?: PartialDeep<LINETypes.SIMInfo> | undefined): Nes
 export function StopBundleSubscriptionRequest(
 	param?: PartialDeep<LINETypes.StopBundleSubscriptionRequest> | undefined,
 ): NestedArray {
-	return typeof param === "undefined" ? [] : [, [8, 2, Ob1_K1(param.storeCode)]];
+	return typeof param === "undefined"
+		? []
+		: [
+				[8, 1, param.subscriptionService],
+				[8, 2, Ob1_K1(param.storeCode)],
+			];
 }
 export function Qj_e0(param: LINETypes.Qj_e0 | undefined): (LINETypes.Qj_e0 & number) | undefined {
 	return typeof param === "string" ? LINETypes.enums.Qj_e0[param] : param;

@@ -927,16 +927,17 @@ export const Thrift: LooseType = {
 		"157": "NOTIFIED_GCS_REFRESH_CONTENT",
 		"158": "EDIT_MESSAGE",
 		"159": "NOTIFIED_EDIT_MESSAGE",
-		"160": "ADD_SCHEDULED_MESSAGE",
-		"161": "UPDATE_SCHEDULED_MESSAGE",
-		"162": "DELETE_SCHEDULED_MESSAGE",
-		"163": "E2EE_REENCRYPT_SCHEDULED_MESSAGE",
-		"164": "SEND_FAILED_SCHEDULED_MESSAGE",
-		"165": "SEND_SUCCEEDED_SCHEDULED_MESSAGE",
-		"166": "UPDATE_SERVICE_CHAT",
-		"167": "MARK_SERVICE_CHAT_AS_READ",
-		"168": "UPDATE_SERVICE_CHAT_NOTIFICATION_TEXT",
+		"160": "UPDATE_SERVICE_CHAT",
+		"161": "MARK_SERVICE_CHAT_AS_READ",
+		"162": "UPDATE_SERVICE_CHAT_NOTIFICATION_TEXT",
+		"163": "ADD_SCHEDULED_MESSAGE",
+		"164": "UPDATE_SCHEDULED_MESSAGE",
+		"165": "DELETE_SCHEDULED_MESSAGE",
+		"166": "E2EE_REENCRYPT_SCHEDULED_MESSAGE",
+		"167": "SEND_FAILED_SCHEDULED_MESSAGE",
+		"168": "SEND_SUCCEEDED_SCHEDULED_MESSAGE",
 		"169": "LINE_AUTH_NOTIFICATION",
+		"170": "NOTIFIED_GCS_CONSUMABLE_BADGE",
 	},
 	"P70_g": {
 		"1000": "INVALID_REQUEST",
@@ -1180,6 +1181,7 @@ export const Thrift: LooseType = {
 		"56": "COMMERCE_TW_TAB",
 		"57": "PREMIUM_PRODUCT_DEFINITION",
 		"58": "DATAMODE",
+		"59": "GCS_CONSUMABLE_BADGE",
 	},
 	"Pb1_EnumC13221w3": {
 		"0": "UNKNOWN",
@@ -1716,6 +1718,18 @@ export const Thrift: LooseType = {
 		"118": "AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE",
 		"119": "AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_VERSION",
 		"120": "AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_PREMIUM_TYPE",
+		"121": "LAB_MESSAGE_SCHEDULING",
+		"122": "HOME_NOTIFICATION_FEED_OPERATION_PROMOTION",
+		"123": "HOME_NOTIFICATION_FEED_OPERATION_TRENDING",
+		"124": "HOME_NOTIFICATION_NOTICE_OPERATION_GENERAL",
+		"125": "MANUAL_READ_RECEIPTS",
+		"126": "AGREEMENT_LYP_PREMIUM_BACKUP_REGION",
+		"127": "AGREEMENT_LYP_PREMIUM_ALBUM_REGION",
+		"128": "AGREEMENT_LYP_PREMIUM_MULTI_PROFILE_REGION",
+		"129": "AGREEMENT_LYP_PREMIUM_UNSEND_REGION",
+		"130": "AGREEMENT_LYP_PREMIUM_MESSAGE_EDIT_REGION",
+		"131": "AGREEMENT_LYP_PREMIUM_MESSAGE_SCHEDULING_REGION",
+		"132": "AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_REGION",
 	},
 	"SnsIdType": {
 		"1": "FACEBOOK",
@@ -3892,7 +3906,7 @@ export const Thrift: LooseType = {
 		{
 			"fid": 4,
 			"name": "subscriptionService",
-			"struct": "Ob1_S1",
+			"type": 8,
 		},
 	],
 	"AddProductToSubscriptionSlotResponse": [
@@ -5798,7 +5812,7 @@ export const Thrift: LooseType = {
 		{
 			"fid": 2,
 			"name": "subscriptionService",
-			"struct": "Ob1_S1",
+			"type": 8,
 		},
 		{
 			"fid": 3,
@@ -8621,7 +8635,7 @@ export const Thrift: LooseType = {
 		{
 			"fid": 4,
 			"name": "type",
-			"struct": "VR0_WR0_a",
+			"type": 8,
 		},
 		{
 			"fid": 5,
@@ -16106,7 +16120,7 @@ export const Thrift: LooseType = {
 		{
 			"fid": 1,
 			"name": "subscriptionService",
-			"struct": "Ob1_S1",
+			"type": 8,
 		},
 		{
 			"fid": 2,
@@ -16254,7 +16268,7 @@ export const Thrift: LooseType = {
 		{
 			"fid": 4,
 			"name": "subscriptionService",
-			"struct": "Ob1_S1",
+			"type": 8,
 		},
 		{
 			"fid": 5,
@@ -21281,6 +21295,111 @@ export const Thrift: LooseType = {
 			"name": "phoneNumberDeleteEnable",
 			"type": 2,
 		},
+		{
+			"fid": 142,
+			"name": "securityCardRequired",
+			"type": 2,
+		},
+		{
+			"fid": 143,
+			"name": "labMessageEdit",
+			"type": 2,
+		},
+		{
+			"fid": 144,
+			"name": "agreementLypPremiumMessageScheduling",
+			"type": 10,
+		},
+		{
+			"fid": 145,
+			"name": "agreementLypPremiumMessageSchedulingVersion",
+			"type": 10,
+		},
+		{
+			"fid": 146,
+			"name": "agreementLypPremiumMessageSchedulingPremiumType",
+			"type": 11,
+		},
+		{
+			"fid": 147,
+			"name": "labPremiumFriendsManagement",
+			"type": 2,
+		},
+		{
+			"fid": 148,
+			"name": "agreementLypPremiumMuteMessage",
+			"type": 10,
+		},
+		{
+			"fid": 149,
+			"name": "agreementLypPremiumMuteMessageVersion",
+			"type": 10,
+		},
+		{
+			"fid": 150,
+			"name": "agreementLypPremiumMuteMessagePremiumType",
+			"type": 11,
+		},
+		{
+			"fid": 151,
+			"name": "labMessageScheduling",
+			"type": 2,
+		},
+		{
+			"fid": 152,
+			"name": "homeNotificationFeedOperationPromotion",
+			"type": 2,
+		},
+		{
+			"fid": 153,
+			"name": "homeNotificationFeedOperationTrending",
+			"type": 2,
+		},
+		{
+			"fid": 154,
+			"name": "homeNotificationNoticeOperationGeneral",
+			"type": 2,
+		},
+		{
+			"fid": 155,
+			"name": "manualReadReceipts",
+			"type": 2,
+		},
+		{
+			"fid": 156,
+			"name": "agreementLypPremiumBackupRegion",
+			"type": 11,
+		},
+		{
+			"fid": 157,
+			"name": "agreementLypPremiumAlbumRegion",
+			"type": 11,
+		},
+		{
+			"fid": 158,
+			"name": "agreementLypPremiumMultiProfileRegion",
+			"type": 11,
+		},
+		{
+			"fid": 159,
+			"name": "agreementLypPremiumUnsendRegion",
+			"type": 11,
+		},
+		{
+			"fid": 160,
+			"name": "agreementLypPremiumMessageEditRegion",
+			"type": 11,
+		},
+		{
+			"fid": 161,
+			"name": "agreementLypPremiumMessageSchedulingRegion",
+			"type": 11,
+		},
+		{
+			"fid": 162,
+			"name": "agreementLypPremiumMuteMessageRegion",
+			"type": 11,
+		},
 	],
 	"ShareTargetPickerResultRequest": [
 		{
@@ -24227,7 +24346,7 @@ export const Thrift: LooseType = {
 		{
 			"fid": 2,
 			"name": "subscriptionService",
-			"struct": "Ob1_S1",
+			"type": 8,
 		},
 		{
 			"fid": 3,
@@ -39302,6 +39421,40 @@ export const Thrift: LooseType = {
 		{
 			"fid": 2,
 			"name": "errorMessage",
+			"type": 11,
+		},
+	],
+	"ExcludeType": {
+		"0": "MINOR_SEARCH",
+	},
+	"MessageStatusType": {
+		"1": "MESSAGE_REACTION",
+	},
+	"PaidSquareFormAttribute": {
+		"1": "STATE",
+	},
+	"PreconditionFailedExtraInfo": {
+		"0": "DUPLICATED_DISPLAY_NAME",
+	},
+	"SquareChatAnnouncementType": {
+		"0": "TEXT_MESSAGE",
+	},
+	"SquareMemberRelationAttribute": {
+		"1": "BLOCKED",
+	},
+	"SquareThreadMemberAttribute": {
+		"1": "MEMBERSHIP_STATE",
+	},
+	"SquareUserSettingsAttribute": {
+		"1": "LIVE_TALK_NOTIFICATION",
+	},
+	"StatusBadge": {
+		"1": "LIVETALK_ONAIR",
+	},
+	"RequestDeletePaidSquareRequest": [
+		{
+			"fid": 1,
+			"name": "squareMid",
 			"type": 11,
 		},
 	],

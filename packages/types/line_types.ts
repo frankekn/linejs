@@ -590,6 +590,36 @@ export const enums: {
 		SquareSubscriptionStatus & number
 	>;
 	TermsType: Record<TermsType & string, TermsType & number>;
+	ExcludeType: Record<ExcludeType & string, ExcludeType & number>;
+	MessageStatusType: Record<
+		MessageStatusType & string,
+		MessageStatusType & number
+	>;
+	PaidSquareFormAttribute: Record<
+		PaidSquareFormAttribute & string,
+		PaidSquareFormAttribute & number
+	>;
+	PreconditionFailedExtraInfo: Record<
+		PreconditionFailedExtraInfo & string,
+		PreconditionFailedExtraInfo & number
+	>;
+	SquareChatAnnouncementType: Record<
+		SquareChatAnnouncementType & string,
+		SquareChatAnnouncementType & number
+	>;
+	SquareMemberRelationAttribute: Record<
+		SquareMemberRelationAttribute & string,
+		SquareMemberRelationAttribute & number
+	>;
+	SquareThreadMemberAttribute: Record<
+		SquareThreadMemberAttribute & string,
+		SquareThreadMemberAttribute & number
+	>;
+	SquareUserSettingsAttribute: Record<
+		SquareUserSettingsAttribute & string,
+		SquareUserSettingsAttribute & number
+	>;
+	StatusBadge: Record<StatusBadge & string, StatusBadge & number>;
 } = {
 	"AR0_g": {
 		"ILLEGAL_ARGUMENT": 16641,
@@ -1517,16 +1547,17 @@ export const enums: {
 		"NOTIFIED_GCS_REFRESH_CONTENT": 157,
 		"EDIT_MESSAGE": 158,
 		"NOTIFIED_EDIT_MESSAGE": 159,
-		"ADD_SCHEDULED_MESSAGE": 160,
-		"UPDATE_SCHEDULED_MESSAGE": 161,
-		"DELETE_SCHEDULED_MESSAGE": 162,
-		"E2EE_REENCRYPT_SCHEDULED_MESSAGE": 163,
-		"SEND_FAILED_SCHEDULED_MESSAGE": 164,
-		"SEND_SUCCEEDED_SCHEDULED_MESSAGE": 165,
-		"UPDATE_SERVICE_CHAT": 166,
-		"MARK_SERVICE_CHAT_AS_READ": 167,
-		"UPDATE_SERVICE_CHAT_NOTIFICATION_TEXT": 168,
+		"UPDATE_SERVICE_CHAT": 160,
+		"MARK_SERVICE_CHAT_AS_READ": 161,
+		"UPDATE_SERVICE_CHAT_NOTIFICATION_TEXT": 162,
+		"ADD_SCHEDULED_MESSAGE": 163,
+		"UPDATE_SCHEDULED_MESSAGE": 164,
+		"DELETE_SCHEDULED_MESSAGE": 165,
+		"E2EE_REENCRYPT_SCHEDULED_MESSAGE": 166,
+		"SEND_FAILED_SCHEDULED_MESSAGE": 167,
+		"SEND_SUCCEEDED_SCHEDULED_MESSAGE": 168,
 		"LINE_AUTH_NOTIFICATION": 169,
+		"NOTIFIED_GCS_CONSUMABLE_BADGE": 170,
 	},
 	"P70_g": {
 		"INVALID_REQUEST": 1000,
@@ -1770,6 +1801,7 @@ export const enums: {
 		"COMMERCE_TW_TAB": 56,
 		"PREMIUM_PRODUCT_DEFINITION": 57,
 		"DATAMODE": 58,
+		"GCS_CONSUMABLE_BADGE": 59,
 	},
 	"Pb1_EnumC13221w3": {
 		"UNKNOWN": 0,
@@ -2306,6 +2338,18 @@ export const enums: {
 		"AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE": 118,
 		"AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_VERSION": 119,
 		"AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_PREMIUM_TYPE": 120,
+		"LAB_MESSAGE_SCHEDULING": 121,
+		"HOME_NOTIFICATION_FEED_OPERATION_PROMOTION": 122,
+		"HOME_NOTIFICATION_FEED_OPERATION_TRENDING": 123,
+		"HOME_NOTIFICATION_NOTICE_OPERATION_GENERAL": 124,
+		"MANUAL_READ_RECEIPTS": 125,
+		"AGREEMENT_LYP_PREMIUM_BACKUP_REGION": 126,
+		"AGREEMENT_LYP_PREMIUM_ALBUM_REGION": 127,
+		"AGREEMENT_LYP_PREMIUM_MULTI_PROFILE_REGION": 128,
+		"AGREEMENT_LYP_PREMIUM_UNSEND_REGION": 129,
+		"AGREEMENT_LYP_PREMIUM_MESSAGE_EDIT_REGION": 130,
+		"AGREEMENT_LYP_PREMIUM_MESSAGE_SCHEDULING_REGION": 131,
+		"AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_REGION": 132,
 	},
 	"SnsIdType": {
 		"FACEBOOK": 1,
@@ -3442,6 +3486,33 @@ export const enums: {
 		"AI_QNA_BOT": 1,
 		"PAID_SQUARE_SUBSCRIPTION": 2,
 		"PAID_SQUARE_CREATION": 3,
+	},
+	"ExcludeType": {
+		"MINOR_SEARCH": 0,
+	},
+	"MessageStatusType": {
+		"MESSAGE_REACTION": 1,
+	},
+	"PaidSquareFormAttribute": {
+		"STATE": 1,
+	},
+	"PreconditionFailedExtraInfo": {
+		"DUPLICATED_DISPLAY_NAME": 0,
+	},
+	"SquareChatAnnouncementType": {
+		"TEXT_MESSAGE": 0,
+	},
+	"SquareMemberRelationAttribute": {
+		"BLOCKED": 1,
+	},
+	"SquareThreadMemberAttribute": {
+		"MEMBERSHIP_STATE": 1,
+	},
+	"SquareUserSettingsAttribute": {
+		"LIVE_TALK_NOTIFICATION": 1,
+	},
+	"StatusBadge": {
+		"LIVETALK_ONAIR": 1,
 	},
 };
 export type AR0_g =
@@ -5026,25 +5097,27 @@ export type OpType =
 	| 159
 	| "NOTIFIED_EDIT_MESSAGE"
 	| 160
-	| "ADD_SCHEDULED_MESSAGE"
-	| 161
-	| "UPDATE_SCHEDULED_MESSAGE"
-	| 162
-	| "DELETE_SCHEDULED_MESSAGE"
-	| 163
-	| "E2EE_REENCRYPT_SCHEDULED_MESSAGE"
-	| 164
-	| "SEND_FAILED_SCHEDULED_MESSAGE"
-	| 165
-	| "SEND_SUCCEEDED_SCHEDULED_MESSAGE"
-	| 166
 	| "UPDATE_SERVICE_CHAT"
-	| 167
+	| 161
 	| "MARK_SERVICE_CHAT_AS_READ"
-	| 168
+	| 162
 	| "UPDATE_SERVICE_CHAT_NOTIFICATION_TEXT"
+	| 163
+	| "ADD_SCHEDULED_MESSAGE"
+	| 164
+	| "UPDATE_SCHEDULED_MESSAGE"
+	| 165
+	| "DELETE_SCHEDULED_MESSAGE"
+	| 166
+	| "E2EE_REENCRYPT_SCHEDULED_MESSAGE"
+	| 167
+	| "SEND_FAILED_SCHEDULED_MESSAGE"
+	| 168
+	| "SEND_SUCCEEDED_SCHEDULED_MESSAGE"
 	| 169
-	| "LINE_AUTH_NOTIFICATION";
+	| "LINE_AUTH_NOTIFICATION"
+	| 170
+	| "NOTIFIED_GCS_CONSUMABLE_BADGE";
 
 export type P70_g = 1000 | "INVALID_REQUEST" | 1001 | "RETRY_REQUIRED";
 
@@ -5392,7 +5465,9 @@ export type Pb1_EnumC13209v5 =
 	| 57
 	| "PREMIUM_PRODUCT_DEFINITION"
 	| 58
-	| "DATAMODE";
+	| "DATAMODE"
+	| 59
+	| "GCS_CONSUMABLE_BADGE";
 
 export type Pb1_EnumC13221w3 = 0 | "UNKNOWN" | 1 | "EUROPEAN_ECONOMIC_AREA";
 
@@ -6206,7 +6281,31 @@ export type SettingsAttributeEx =
 	| 119
 	| "AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_VERSION"
 	| 120
-	| "AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_PREMIUM_TYPE";
+	| "AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_PREMIUM_TYPE"
+	| 121
+	| "LAB_MESSAGE_SCHEDULING"
+	| 122
+	| "HOME_NOTIFICATION_FEED_OPERATION_PROMOTION"
+	| 123
+	| "HOME_NOTIFICATION_FEED_OPERATION_TRENDING"
+	| 124
+	| "HOME_NOTIFICATION_NOTICE_OPERATION_GENERAL"
+	| 125
+	| "MANUAL_READ_RECEIPTS"
+	| 126
+	| "AGREEMENT_LYP_PREMIUM_BACKUP_REGION"
+	| 127
+	| "AGREEMENT_LYP_PREMIUM_ALBUM_REGION"
+	| 128
+	| "AGREEMENT_LYP_PREMIUM_MULTI_PROFILE_REGION"
+	| 129
+	| "AGREEMENT_LYP_PREMIUM_UNSEND_REGION"
+	| 130
+	| "AGREEMENT_LYP_PREMIUM_MESSAGE_EDIT_REGION"
+	| 131
+	| "AGREEMENT_LYP_PREMIUM_MESSAGE_SCHEDULING_REGION"
+	| 132
+	| "AGREEMENT_LYP_PREMIUM_MUTE_MESSAGE_REGION";
 
 export type SnsIdType =
 	| 1
@@ -8205,7 +8304,7 @@ export interface AddProductToSubscriptionSlotRequest {
 	productType: Ob1_O0;
 	productId: string;
 	oldProductId: string;
-	subscriptionService: any;
+	subscriptionService: number;
 }
 
 export interface AddProductToSubscriptionSlotResponse {
@@ -8826,7 +8925,7 @@ export interface CategoryName {
 
 export interface ChangeSubscriptionRequest {
 	billingItemId: string;
-	subscriptionService: any;
+	subscriptionService: number;
 	storeCode: Ob1_K1;
 }
 
@@ -9772,7 +9871,7 @@ export interface FontMeta {
 	id: string;
 	name: string;
 	displayName: string;
-	type: any;
+	type: number;
 	font: FileMeta;
 	fontSubset: FileMeta;
 	expiresAtMillis: Int64;
@@ -11119,7 +11218,7 @@ export interface GetUserProfileResponse {
 }
 
 export interface GetUserSettingsRequest {
-	requestedAttrs: any[];
+	requestedAttrs: SquareUserSettingsAttribute[];
 }
 
 export interface GetUserSettingsResponse {
@@ -12483,7 +12582,7 @@ export interface Ob1_C12608b {
 }
 
 export interface Ob1_C12618e0 {
-	subscriptionService: any;
+	subscriptionService: number;
 	continuationToken: string;
 	limit: number;
 	productType: Ob1_O0;
@@ -12553,7 +12652,7 @@ export interface Ob1_U {
 	productType: Ob1_O0;
 	continuationToken: string;
 	limit: number;
-	subscriptionService: any;
+	subscriptionService: number;
 	sortType: Ob1_V1;
 }
 
@@ -14243,6 +14342,27 @@ export interface Settings {
 	notificationNoteMention: boolean;
 	notificationAlbumLike: boolean;
 	phoneNumberDeleteEnable: boolean;
+	securityCardRequired: boolean;
+	labMessageEdit: boolean;
+	agreementLypPremiumMessageScheduling: Int64;
+	agreementLypPremiumMessageSchedulingVersion: Int64;
+	agreementLypPremiumMessageSchedulingPremiumType: string;
+	labPremiumFriendsManagement: boolean;
+	agreementLypPremiumMuteMessage: Int64;
+	agreementLypPremiumMuteMessageVersion: Int64;
+	agreementLypPremiumMuteMessagePremiumType: string;
+	labMessageScheduling: boolean;
+	homeNotificationFeedOperationPromotion: boolean;
+	homeNotificationFeedOperationTrending: boolean;
+	homeNotificationNoticeOperationGeneral: boolean;
+	manualReadReceipts: boolean;
+	agreementLypPremiumBackupRegion: string;
+	agreementLypPremiumAlbumRegion: string;
+	agreementLypPremiumMultiProfileRegion: string;
+	agreementLypPremiumUnsendRegion: string;
+	agreementLypPremiumMessageEditRegion: string;
+	agreementLypPremiumMessageSchedulingRegion: string;
+	agreementLypPremiumMuteMessageRegion: string;
 }
 
 export interface ShareTargetPickerResultRequest {
@@ -15164,7 +15284,7 @@ export interface SubscriptionState {
 
 export interface SubscriptionStatus {
 	billingItemId: string;
-	subscriptionService: any;
+	subscriptionService: number;
 	period: string;
 	localizedName: string;
 	freeTrial: boolean;
@@ -15598,7 +15718,7 @@ export interface UpdateSquareResponse {
 }
 
 export interface UpdateUserSettingsRequest {
-	updatedAttrs: any[];
+	updatedAttrs: SquareUserSettingsAttribute[];
 	userSettings: SquareUserSettings;
 }
 
@@ -21753,4 +21873,26 @@ export interface ValidateTextsRequest {
 export interface ValidateTextsResponse {
 	success: boolean;
 	errorMessage: string;
+}
+
+export type ExcludeType = 0 | "MINOR_SEARCH";
+
+export type MessageStatusType = 1 | "MESSAGE_REACTION";
+
+export type PaidSquareFormAttribute = 1 | "STATE";
+
+export type PreconditionFailedExtraInfo = 0 | "DUPLICATED_DISPLAY_NAME";
+
+export type SquareChatAnnouncementType = 0 | "TEXT_MESSAGE";
+
+export type SquareMemberRelationAttribute = 1 | "BLOCKED";
+
+export type SquareThreadMemberAttribute = 1 | "MEMBERSHIP_STATE";
+
+export type SquareUserSettingsAttribute = 1 | "LIVE_TALK_NOTIFICATION";
+
+export type StatusBadge = 1 | "LIVETALK_ONAIR";
+
+export interface RequestDeletePaidSquareRequest {
+	squareMid: string;
 }

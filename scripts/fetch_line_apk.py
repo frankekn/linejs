@@ -17,7 +17,7 @@ No JavaScript is involved — every step is a static-HTML fetch that we parse
 with regex. Cookies are kept across requests via http.cookiejar.
 
 `.apkm` is a signed zip; we extract base.apk + split_config.*.apk so the rest
-of the tooling (jadx, apktool, decompile.py) operates on real APKs.
+of the tooling (jadx, apktool, decompile.ts) operates on real APKs.
 
 Usage:
     python scripts/fetch_line_apk.py                            # latest, arm64-v8a
@@ -121,6 +121,18 @@ _VERSION_LINK_RE = re.compile(
 )
 
 
+def parse_version_key(ver: str) -> tuple[int, ...]:
+    """Parse dotted version string into a comparable integer tuple."""
+    parts: list[int] = []
+    for seg in ver.split("."):
+        if seg.isdigit():
+            parts.append(int(seg))
+        else:
+            m = re.match(r"(\d+)", seg)
+            parts.append(int(m.group(1)) if m else -1)
+    return tuple(parts)
+
+
 def list_versions(opener) -> list[tuple[str, str]]:
     body = fetch_text(opener, APP_LANDING)
     seen: set[str] = set()
@@ -131,6 +143,7 @@ def list_versions(opener) -> list[tuple[str, str]]:
             continue
         seen.add(ver)
         out.append((ver, HOST + m.group(1)))
+    out.sort(key=lambda item: parse_version_key(item[0]), reverse=True)
     return out
 
 
@@ -324,7 +337,11 @@ def main() -> None:
     if not args.no_extract:
         inner = extract_apkm(apkm_path, out_dir)
         for ap in inner:
-            log(f"  extracted: {ap.relative_to(ROOT)} ({ap.stat().st_size / 1024 / 1024:.1f} MB)")
+            try:
+                shown = ap.relative_to(ROOT)
+            except ValueError:
+                shown = ap
+            log(f"  extracted: {shown} ({ap.stat().st_size / 1024 / 1024:.1f} MB)")
 
 
 if __name__ == "__main__":

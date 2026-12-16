@@ -186,7 +186,8 @@ if (import.meta.main) {
 				);
 			const rewrites = /Rewrote\s+(\d+)\s+field/m.exec(applyOut);
 			const addsZero = adds && adds[1] === "0" && adds[2] === "0" && adds[3] === "0";
-			const rewritesZero = rewrites && rewrites[1] === "0";
+			const noMismatches = /no type\/name\/fid mismatches between APK and linejs/.test(applyOut);
+			const rewritesZero = noMismatches || (rewrites !== null && rewrites[1] === "0");
 			if (addsZero && rewritesZero) {
 				console.log(`\nschema converged after pass ${pass}`);
 				break;
@@ -234,6 +235,9 @@ if (import.meta.main) {
 	});
 	await runStep("package tests", pnpm, ["exec", "vp", "test"], {
 		cwd: packageRoot,
+	});
+	await runStep("script tests", pnpm, ["run", "test:scripts"], {
+		cwd: linejsRoot,
 	});
 
 	console.log(`\n=== sync complete ===`);

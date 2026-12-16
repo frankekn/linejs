@@ -69,6 +69,7 @@ import {
 	classifyPair,
 	DEFAULT_GATE_OPTIONS,
 	type GateOptions,
+	jaccard,
 	type Pairing,
 } from "./gates.ts";
 
@@ -85,10 +86,16 @@ import {
 	type LineField,
 	type LineStruct,
 	type LineThrift,
+	matchIdlToLineThrift,
+	realNameConflicts,
+	resolveRefName,
+	sanitizeUnresolvedRefs,
 	type StructDef,
 	TType,
 	type TypeExpr,
 } from "../thrift/sync_thrift.ts";
+
+export { realNameConflicts };
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 
@@ -105,6 +112,7 @@ interface Args {
 	limit: number;
 	strict: boolean;
 	rewriteMismatches: boolean;
+	rewriteFieldNames: boolean;
 	rewriteEnums: boolean;
 	servicesReport: string;
 	gates: GateOptions;
@@ -120,6 +128,7 @@ function parseArgs(argv: string[]): Args {
 		limit: 0,
 		strict: false,
 		rewriteMismatches: false,
+		rewriteFieldNames: false,
 		rewriteEnums: false,
 		servicesReport: "",
 		gates: { ...DEFAULT_GATE_OPTIONS },
@@ -150,6 +159,9 @@ function parseArgs(argv: string[]): Args {
 				break;
 			case "--rewrite-mismatches":
 				out.rewriteMismatches = true;
+				break;
+			case "--rewrite-field-names":
+				out.rewriteFieldNames = true;
 				break;
 			case "--rewrite-enums":
 				out.rewriteEnums = true;
@@ -185,7 +197,7 @@ type RegVal =
 	| { kind: "new"; klass: string } // pre-construction object placeholder
 	| { kind: "constructed"; klass: string }; // post-<init> object
 
-interface SmaliClass {
+export interface SmaliClass {
 	name: string; // FQCN with `L...;` stripped, slashes preserved: e.g. `fh8/u6`
 	rawName: string; // `Lfh8/u6;`
 	modifiers: Set<string>; // `public`, `final`, `enum`, etc.
@@ -194,6 +206,7 @@ interface SmaliClass {
 	staticFields: Array<{ name: string; type: string }>;
 	enclosingClinit: ClinitData;
 	filePath: string; // path to the .smali file (used for $StandardScheme lookup)
+	realName?: string; // canonical struct name extracted from toString(), if any
 }
 
 interface ClinitData {
@@ -208,7 +221,7 @@ interface ClinitData {
 const FIELD_DECL_RE = /^\.field\s+([\w\s]+?)\s+(\w+):(L[^;]+;|\[[^;]+;|\w)/;
 const FQCN_RE = /^L([\w./$]+);$/;
 
-function parseSmaliFile(src: string, filePath: string): SmaliClass | null {
+export function parseSmaliFile(src: string, filePath: string): SmaliClass | null {
 	const lines = src.split("\n");
 
 	let name = "";
@@ -219,7 +232,9 @@ function parseSmaliFile(src: string, filePath: string): SmaliClass | null {
 	const staticFields: Array<{ name: string; type: string }> = [];
 
 	let inClinit = false;
+	let inToString = false;
 	let clinitLines: string[] = [];
+	let realName: string | undefined;
 
 	for (const raw of lines) {
 		const line = raw.trim();
@@ -246,11 +261,17 @@ function parseSmaliFile(src: string, filePath: string): SmaliClass | null {
 			if (line.includes("<clinit>()V")) {
 				inClinit = true;
 				clinitLines = [];
+			} else if (/^\.method\s+(?:[\w]+\s+)*toString\(\)Ljava\/lang\/String;$/.test(line)) {
+				inToString = true;
 			}
 		} else if (line.startsWith(".end method")) {
 			if (inClinit) inClinit = false;
+			if (inToString) inToString = false;
 		} else if (inClinit) {
 			clinitLines.push(line);
+		} else if (inToString && !realName) {
+			const m = /^const-string(?:\/jumbo)?\s+\w+,\s+"([A-Za-z][A-Za-z0-9_]*)\(/.exec(line);
+			if (m) realName = m[1];
 		}
 	}
 
@@ -265,6 +286,7 @@ function parseSmaliFile(src: string, filePath: string): SmaliClass | null {
 		staticFields,
 		enclosingClinit,
 		filePath,
+		...(realName ? { realName } : {}),
 	};
 }
 
@@ -535,6 +557,7 @@ function buildFieldDef(
 	tfield: { name: string; ttype: number; fid: number },
 	index: number,
 	instanceFields: Array<{ name: string; type: string }>,
+	keyByJvmDesc: Map<string, string>,
 ): FieldDef {
 	const tt = tTypeFromByte(tfield.ttype);
 	let typeExpr: TypeExpr;
@@ -554,7 +577,7 @@ function buildFieldDef(
 	} else {
 		// STRUCT / MAP / SET / LIST — try to resolve target class via instance field
 		const inst = instanceFields[index];
-		const refName = inst ? javaTypeToShortName(inst.type) : null;
+		const refName = inst ? (keyByJvmDesc.get(inst.type) ?? javaTypeToShortName(inst.type)) : null;
 		if (tt === TType.STRUCT && refName) {
 			typeExpr = { kind: "ref", name: refName };
 		} else if (tt === TType.LIST) {
@@ -597,7 +620,12 @@ function javaTypeToShortName(jvmType: string): string | null {
 	return tail.split("$").pop()!;
 }
 
-function buildIDL(classes: SmaliClass[]): IDL {
+export function buildIDL(classes: SmaliClass[]): {
+	idl: IDL;
+	pathByStruct: Map<string, string>;
+	keyByJvmDesc: Map<string, string>;
+	realNameByStruct: Map<string, string>;
+} {
 	const idl: IDL = {
 		enums: new Map(),
 		structs: new Map(),
@@ -605,58 +633,85 @@ function buildIDL(classes: SmaliClass[]): IDL {
 		typedefs: new Map(),
 		consts: new Map(),
 	};
+	const pathByStruct = new Map<string, string>();
+	const keyByJvmDesc = new Map<string, string>();
+	const realNameByStruct = new Map<string, string>();
+
+	// Thrift detection — both gates are structural, not name-based, so the
+	// extractor works against any LINE build regardless of how the Thrift
+	// library got shaded by R8/ProGuard:
+	//
+	//   - Thrift struct: <clinit> contains ≥1 invoke of <init>(String, B, S)
+	//                    (TField constructor signature)
+	//   - Thrift enum:   class declared with the `enum` modifier AND <clinit>
+	//                    contains ≥1 invoke of <init>(String, I, I) where the
+	//                    target is the enum class itself (Thrift's generated
+	//                    enum-member ctor takes name, ordinal, value)
+	const classified: Array<{
+		cls: SmaliClass;
+		kind: "enum" | "struct";
+		short: string;
+	}> = [];
+	const shortCount = new Map<string, number>();
 
 	for (const c of classes) {
+		const isEnum = c.modifiers.has("enum") && c.enclosingClinit.enumConstantCalls.length > 0;
+		const isStruct = !c.modifiers.has("enum") && c.enclosingClinit.tfieldCalls.length > 0;
+		if (!isEnum && !isStruct) continue;
 		// Preserve enclosing-class prefixes so SquareService's inner method-arg
 		// classes (e.g. SquareService$sendMessage_args) don't collide with
 		// TalkService's identically-named ones. linejs convention is to join
 		// with underscore: SquareService_sendMessage_args.
 		const short = c.name.split("/").pop()!.replaceAll("$", "_");
-		// Thrift detection — both gates are structural, not name-based, so the
-		// extractor works against any LINE build regardless of how the Thrift
-		// library got shaded by R8/ProGuard:
-		//
-		//   - Thrift struct: <clinit> contains ≥1 invoke of <init>(String, B, S)
-		//                    (TField constructor signature)
-		//   - Thrift enum:   class declared with the `enum` modifier AND <clinit>
-		//                    contains ≥1 invoke of <init>(String, I, I) where the
-		//                    target is the enum class itself (Thrift's generated
-		//                    enum-member ctor takes name, ordinal, value)
-		const looksLikeThriftEnum =
-			c.modifiers.has("enum") && c.enclosingClinit.enumConstantCalls.length > 0;
-		const looksLikeThriftStruct =
-			!c.modifiers.has("enum") && c.enclosingClinit.tfieldCalls.length > 0;
+		shortCount.set(short, (shortCount.get(short) ?? 0) + 1);
+		classified.push({ cls: c, kind: isEnum ? "enum" : "struct", short });
+	}
 
-		if (looksLikeThriftEnum) {
-			const members: EnumMember[] = c.enclosingClinit.enumConstantCalls.map((m) => ({
+	// Pass 1: assign stable IDL keys before building field references.
+	// Canonical non-colliding names stay short (Tier A); synthetic/colliding
+	// R8 names keep their package-qualified path so distinct structs don't
+	// overwrite each other.
+	const assigned = new Map<SmaliClass, string>();
+	for (const item of classified) {
+		const idlKey =
+			!isR8SyntheticName(item.short) && shortCount.get(item.short) === 1
+				? item.short
+				: item.cls.name.replaceAll("$", "_");
+		assigned.set(item.cls, idlKey);
+		keyByJvmDesc.set(item.cls.rawName, idlKey);
+	}
+
+	// Pass 2: construct IDL entries and pathByStruct in lockstep.
+	for (const item of classified) {
+		const idlKey = assigned.get(item.cls)!;
+		if (item.kind === "enum") {
+			const members: EnumMember[] = item.cls.enclosingClinit.enumConstantCalls.map((m) => ({
 				name: m.name,
 				value: m.value,
 			}));
-			idl.enums.set(short, { name: short, members });
-			continue;
-		}
-
-		if (looksLikeThriftStruct) {
-			const fields: FieldDef[] = c.enclosingClinit.tfieldCalls.map((tf, i) =>
-				buildFieldDef(tf, i, c.instanceFields),
+			idl.enums.set(idlKey, { name: idlKey, members });
+		} else {
+			const fields: FieldDef[] = item.cls.enclosingClinit.tfieldCalls.map((tf, i) =>
+				buildFieldDef(tf, i, item.cls.instanceFields, keyByJvmDesc),
 			);
 			fields.sort((a, b) => a.fid - b.fid);
-			idl.structs.set(short, { name: short, kind: "struct", fields });
+			idl.structs.set(idlKey, { name: idlKey, kind: "struct", fields });
+			pathByStruct.set(idlKey, item.cls.filePath);
+			if (item.cls.realName) realNameByStruct.set(idlKey, item.cls.realName);
 		}
 	}
 
-	return idl;
+	return { idl, pathByStruct, keyByJvmDesc, realNameByStruct };
 }
 
-/** R8-synthetic class names (one to three lowercase chars + optional digit).
- *  These are obfuscated method-arg / -result holder structs whose canonical
- *  names have been erased; importing them as new top-level entries in
- *  thrift.ts would be noise. The matcher still gets a shot at them — if a
- *  short-named extracted struct has the same field shape as an existing
- *  linejs entry, sync_thrift's Jaccard matcher will route any new fields to
- *  that entry, so we only drop the *new-type* output, not the source. */
-function isR8SyntheticName(s: string): boolean {
-	return /^[a-z]{1,3}[0-9]?$/.test(s);
+/** R8-synthetic or package-qualified class names (one to three chars + optional
+ *  digits, or retaining a `/` package separator). Importing them as new top-level
+ *  entries in thrift.ts would be noise. The matcher still gets a shot at them —
+ *  if a keyed struct has the same field shape as an existing linejs entry,
+ *  sync_thrift's Jaccard matcher will route any new fields to that entry, so we
+ *  only drop the *new-type* output, not the source. */
+export function isR8SyntheticName(s: string): boolean {
+	return s.includes("/") || /^[a-zA-Z]{1,3}[0-9]*$/.test(s);
 }
 
 // =========================================================================
@@ -909,6 +964,7 @@ function wrapInCurrentContainer(currentExpr: TypeExpr, elem: TypeExpr): TypeExpr
  */
 async function inferStandardSchemeElements(
 	structSmaliPath: string,
+	keyByJvmDesc?: Map<string, string>,
 ): Promise<ContainerElementResult> {
 	const out: ContainerElementResult = { byFid: new Map() };
 
@@ -962,7 +1018,7 @@ async function inferStandardSchemeElements(
 		}
 		if (!readMethod) continue;
 		for (const fc of sliceFidCases(readMethod.body)) {
-			const elem = inferRawElement(fc.body);
+			const elem = inferRawElement(fc.body, keyByJvmDesc);
 			if (elem) out.byFid.set(fc.fid, elem);
 		}
 		return out;
@@ -1001,7 +1057,7 @@ function extractMethodBlocks(src: string): SmaliMethod[] {
 }
 
 /** Independent of outer container: produce just the element TypeExpr. */
-function inferRawElement(caseBody: string): TypeExpr | null {
+function inferRawElement(caseBody: string, keyByJvmDesc?: Map<string, string>): TypeExpr | null {
 	const lines = caseBody.split("\n").map((l) => l.trim());
 
 	// Struct element-read
@@ -1014,7 +1070,7 @@ function inferRawElement(caseBody: string): TypeExpr | null {
 			const id = /^invoke-direct\s+\{[^}]+\},\s+(L[^;]+;)->\<init\>\(\)V$/.exec(lines[j]);
 			if (id && id[1] === cls) {
 				const short = cls.replace(/^L|;$/g, "").split("/").pop()!.replaceAll("$", "_");
-				return { kind: "ref", name: short };
+				return { kind: "ref", name: keyByJvmDesc?.get(cls) ?? short };
 			}
 		}
 	}
@@ -1041,6 +1097,7 @@ function inferRawElement(caseBody: string): TypeExpr | null {
 async function refineContainerElements(
 	idl: IDL,
 	pathByStruct: Map<string, string>,
+	keyByJvmDesc?: Map<string, string>,
 ): Promise<{ updated: number; structsTouched: number }> {
 	let updated = 0;
 	let structsTouched = 0;
@@ -1054,7 +1111,7 @@ async function refineContainerElements(
 			.map((f) => f.fid);
 		if (containerFids.length === 0) continue;
 
-		const result = await inferStandardSchemeElements(path);
+		const result = await inferStandardSchemeElements(path, keyByJvmDesc);
 		let touched = false;
 		for (const f of struct.fields) {
 			const inferredElem = result.byFid.get(f.fid);
@@ -1139,7 +1196,7 @@ interface EnumMismatch {
  *   recorded as an enum (object form `{ "0": "NAME" }`) we return I32,
  *   otherwise STRUCT.
  */
-function fieldTtype(f: LineField, thrift: LineThrift): number {
+function fieldTtype(f: LineField, thrift: LineThrift): number | null {
 	if (typeof f.type === "number") return f.type;
 	if (typeof f.struct === "string") {
 		const target = thrift[f.struct];
@@ -1148,8 +1205,22 @@ function fieldTtype(f: LineField, thrift: LineThrift): number {
 	}
 	if (f.list !== undefined) return TType.LIST;
 	if (f.set !== undefined) return TType.SET;
-	if (f.map !== undefined) return TType.MAP;
-	return TType.STRING;
+	if (f.map !== undefined || f.key !== undefined) return TType.MAP;
+	return null;
+}
+
+function findMissingRef(expr: TypeExpr, thrift: LineThrift): string | null {
+	switch (expr.kind) {
+		case "primitive":
+			return null;
+		case "ref":
+			return expr.name in thrift ? null : expr.name;
+		case "list":
+		case "set":
+			return findMissingRef(expr.elem, thrift);
+		case "map":
+			return findMissingRef(expr.key, thrift) ?? findMissingRef(expr.value, thrift);
+	}
 }
 
 function fieldTypeExprTtype(t: TypeExpr): number {
@@ -1167,11 +1238,12 @@ function fieldTypeExprTtype(t: TypeExpr): number {
 	}
 }
 
-function verifyMatches(
+export function verifyMatches(
 	idl: IDL,
 	thrift: LineThrift,
 	matchThreshold: number,
 	overrides: Record<string, string> = {},
+	realNameByStruct?: Map<string, string>,
 ): { fieldMismatches: FieldMismatch[]; enumMismatches: EnumMismatch[] } {
 	const linejsEnums = new Map<string, LineEnum>();
 	const linejsStructs = new Map<string, LineStruct>();
@@ -1180,16 +1252,6 @@ function verifyMatches(
 		else linejsEnums.set(name, v as LineEnum);
 	}
 
-	const jaccard = (a: Iterable<string>, b: Iterable<string>): number => {
-		const A = new Set(a);
-		const B = new Set(b);
-		if (A.size === 0 && B.size === 0) return 1;
-		let inter = 0;
-		for (const x of A) if (B.has(x)) inter++;
-		const union = A.size + B.size - inter;
-		return union === 0 ? 1 : inter / union;
-	};
-
 	// ------------------------------------------------------------------
 	// Stage 1: compute candidate matches APK→linejs with scores.
 	// ------------------------------------------------------------------
@@ -1197,20 +1259,27 @@ function verifyMatches(
 		apkName: string;
 		apkStruct: StructDef;
 		linejsName: string;
+		priority: number; // 3 = RPC override, 2 = canonical direct, 1 = jaccard
 		score: number;
 		fieldCount: number;
 	}
 	const structCands: StructCand[] = [];
 	for (const canonical of idl.structs.values()) {
+		const myFields = canonical.fields.map((f) => f.name);
 		// Honor explicit RPC-cross-reference overrides first — they're identity
 		// bindings established by wire-protocol invariants and supersede Jaccard.
 		const override = overrides[canonical.name];
 		if (override && linejsStructs.has(override)) {
+			const target = linejsStructs.get(override)!;
 			structCands.push({
 				apkName: canonical.name,
 				apkStruct: canonical,
 				linejsName: override,
-				score: 1,
+				priority: 3,
+				score: jaccard(
+					myFields,
+					target.map((f) => f.name),
+				),
 				fieldCount: canonical.fields.length,
 			});
 			continue;
@@ -1221,25 +1290,29 @@ function verifyMatches(
 				apkName: canonical.name,
 				apkStruct: canonical,
 				linejsName: canonical.name,
+				priority: 2,
 				score: 1,
 				fieldCount: canonical.fields.length,
 			});
 			continue;
 		}
-		const myFields = canonical.fields.map((f) => f.name);
 		let best: { name: string; score: number } | null = null;
 		for (const [name, s] of linejsStructs) {
+			if (realNameConflicts(realNameByStruct?.get(canonical.name), name)) continue;
 			const score = jaccard(
 				myFields,
 				s.map((f) => f.name),
 			);
-			if (!best || score > best.score) best = { name, score };
+			if (!best || score > best.score || (score === best.score && name < best.name)) {
+				best = { name, score };
+			}
 		}
 		if (best && best.score >= matchThreshold) {
 			structCands.push({
 				apkName: canonical.name,
 				apkStruct: canonical,
 				linejsName: best.name,
+				priority: 1,
 				score: best.score,
 				fieldCount: canonical.fields.length,
 			});
@@ -1256,7 +1329,12 @@ function verifyMatches(
 	const bestByLinejs = new Map<string, StructCand>();
 	for (const c of structCands) {
 		const cur = bestByLinejs.get(c.linejsName);
-		if (!cur || c.score > cur.score) {
+		if (
+			!cur ||
+			c.priority > cur.priority ||
+			(c.priority === cur.priority &&
+				(c.score > cur.score || (c.score === cur.score && c.apkName < cur.apkName)))
+		) {
 			bestByLinejs.set(c.linejsName, c);
 		}
 	}
@@ -1277,7 +1355,7 @@ function verifyMatches(
 		// 1.0* and either side has fewer than 3 fields, the pairing is
 		// effectively a guess — don't surface mismatches against it.
 		const linejsSize = matchStruct.length;
-		if (cand.score < 1.0 && (cand.fieldCount < 3 || linejsSize < 3)) {
+		if (cand.priority === 1 && cand.score < 1.0 && (cand.fieldCount < 3 || linejsSize < 3)) {
 			continue;
 		}
 
@@ -1301,7 +1379,7 @@ function verifyMatches(
 			if (linejsByFidHit && linejsByNameHit && linejsByFidHit === linejsByNameHit) {
 				// Same fid+name; verify ttype agreement.
 				const linejsT = fieldTtype(linejsByFidHit, thrift);
-				if (linejsT !== apkT) {
+				if (linejsT !== null && linejsT !== apkT) {
 					fieldMismatches.push({
 						struct: { canonical: canonical.name, linejs: match.name },
 						apk: { fid: apkField.fid, name: apkField.name, ttype: apkT },
@@ -1323,7 +1401,7 @@ function verifyMatches(
 					linejs: {
 						fid: linejsByFidHit.fid,
 						name: linejsByFidHit.name,
-						ttype: fieldTtype(linejsByFidHit, thrift),
+						ttype: fieldTtype(linejsByFidHit, thrift) ?? 0,
 					},
 					kind: "name-differs-same-fid",
 					match: pairing,
@@ -1337,7 +1415,7 @@ function verifyMatches(
 					linejs: {
 						fid: linejsByNameHit.fid,
 						name: linejsByNameHit.name,
-						ttype: fieldTtype(linejsByNameHit, thrift),
+						ttype: fieldTtype(linejsByNameHit, thrift) ?? 0,
 					},
 					kind: "fid-differs-same-name",
 					match: pairing,
@@ -1352,33 +1430,50 @@ function verifyMatches(
 		apkName: string;
 		apkEnum: EnumDef;
 		linejsName: string;
+		priority: number;
 		score: number;
 		memberCount: number;
 	}
 	const enumCands: EnumCand[] = [];
 	for (const canonical of idl.enums.values()) {
+		const myNames = canonical.members.map((m) => m.name);
+		const override = overrides[canonical.name];
+		if (override && linejsEnums.has(override)) {
+			enumCands.push({
+				apkName: canonical.name,
+				apkEnum: canonical,
+				linejsName: override,
+				priority: 3,
+				score: jaccard(myNames, Object.values(linejsEnums.get(override)!)),
+				memberCount: canonical.members.length,
+			});
+			continue;
+		}
 		const direct = linejsEnums.get(canonical.name);
 		if (direct) {
 			enumCands.push({
 				apkName: canonical.name,
 				apkEnum: canonical,
 				linejsName: canonical.name,
+				priority: 2,
 				score: 1,
 				memberCount: canonical.members.length,
 			});
 			continue;
 		}
-		const myNames = canonical.members.map((m) => m.name);
 		let best: { name: string; score: number } | null = null;
 		for (const [name, e] of linejsEnums) {
 			const score = jaccard(myNames, Object.values(e));
-			if (!best || score > best.score) best = { name, score };
+			if (!best || score > best.score || (score === best.score && name < best.name)) {
+				best = { name, score };
+			}
 		}
 		if (best && best.score >= matchThreshold) {
 			enumCands.push({
 				apkName: canonical.name,
 				apkEnum: canonical,
 				linejsName: best.name,
+				priority: 1,
 				score: best.score,
 				memberCount: canonical.members.length,
 			});
@@ -1387,12 +1482,23 @@ function verifyMatches(
 	const bestEnumByLinejs = new Map<string, EnumCand>();
 	for (const c of enumCands) {
 		const cur = bestEnumByLinejs.get(c.linejsName);
-		if (!cur || c.score > cur.score) bestEnumByLinejs.set(c.linejsName, c);
+		if (
+			!cur ||
+			c.priority > cur.priority ||
+			(c.priority === cur.priority &&
+				(c.score > cur.score || (c.score === cur.score && c.apkName < cur.apkName)))
+		) {
+			bestEnumByLinejs.set(c.linejsName, c);
+		}
 	}
 	for (const cand of bestEnumByLinejs.values()) {
 		const matchEnum = linejsEnums.get(cand.linejsName)!;
 		const linejsMemberCount = Object.keys(matchEnum).length;
-		if (cand.score < 1.0 && (cand.memberCount < 4 || linejsMemberCount < 4)) {
+		if (
+			cand.priority === 1 &&
+			cand.score < 1.0 &&
+			(cand.memberCount < 4 || linejsMemberCount < 4)
+		) {
 			continue;
 		}
 		const enumPairing = classifyPair(
@@ -1466,7 +1572,7 @@ function emitTypeRefRaw(t: TypeExpr): {
 	}
 }
 
-function emitFieldObject(f: FieldDef, indent = "\t\t"): string {
+function emitFieldObject(f: FieldDef, indent = "\t\t", binary = false): string {
 	const ref = emitTypeRefRaw(f.typeExpr);
 	const inner = `${indent}\t`;
 	const lines: string[] = [`${inner}"fid": ${f.fid},`, `${inner}"name": "${f.name}",`];
@@ -1485,6 +1591,9 @@ function emitFieldObject(f: FieldDef, indent = "\t\t"): string {
 		if (ref.key !== undefined) {
 			lines.push(`${inner}"key": ${typeof ref.key === "number" ? ref.key : `"${ref.key}"`},`);
 		}
+	}
+	if (binary) {
+		lines.push(`${inner}"binary": true,`);
 	}
 	return `${indent}{\n${lines.join("\n")}\n${indent}},`;
 }
@@ -1544,7 +1653,7 @@ function findFieldEntry(
 }
 
 /** Same idea, but for the value→name line inside an enum block. */
-function findEnumValueLine(
+export function findEnumValueLine(
 	src: string,
 	enumName: string,
 	value: number,
@@ -1552,21 +1661,49 @@ function findEnumValueLine(
 	const key = findTopLevelKey(src, enumName, "{");
 	if (!key) return null;
 	const startIdx = key.start;
-	// Search forward for the line `\t\t"<value>": "..."` up to the closing `\t}`.
+	let i = key.end;
+	let inStr: false | '"' | "'" = false;
+	let blockEnd = src.length;
+	while (i < src.length) {
+		const c = src[i];
+		if (inStr) {
+			if (c === "\\") {
+				i += 2;
+				continue;
+			}
+			if (c === inStr) inStr = false;
+			i++;
+			continue;
+		}
+		if (c === '"' || c === "'") {
+			inStr = c;
+			i++;
+			continue;
+		}
+		if (c === "}") {
+			blockEnd = i;
+			break;
+		}
+		i++;
+	}
+	// Search forward for the line `\t\t"<value>": "..."` up to the closing `}`.
 	const valueLineRe = new RegExp(`\\t\\t"${value}":\\s*"([^"]*)",`, "g");
 	valueLineRe.lastIndex = startIdx;
 	const m = valueLineRe.exec(src);
-	if (!m) return null;
+	if (!m || m.index >= blockEnd) return null;
 	const lineStart = src.lastIndexOf("\n", m.index) + 1;
-	const lineEnd = src.indexOf("\n", m.index) + 1;
+	const rawLineEnd = src.indexOf("\n", m.index);
+	const lineEnd = rawLineEnd >= 0 ? rawLineEnd + 1 : src.length;
 	return { start: lineStart, end: lineEnd, line: m[0] };
 }
 
-function applyRewrites(
+export function applyRewrites(
 	src: string,
 	fieldMismatches: FieldMismatch[],
 	enumMismatches: EnumMismatch[],
 	apkIdl: IDL,
+	enumMap: Map<string, string> = new Map(),
+	structMap: Map<string, string> = new Map(),
 ): {
 	src: string;
 	appliedField: number;
@@ -1623,7 +1760,24 @@ function applyRewrites(
 	}
 	located.sort((a, b) => b.range.start - a.range.start);
 	for (const loc of located) {
-		const replacement = emitFieldObject(loc.rewrite.apkField) + "\n";
+		const resolvedTypeExpr = sanitizeUnresolvedRefs(
+			resolveRefName(loc.rewrite.apkField.typeExpr, enumMap, structMap, apkIdl.typedefs),
+			apkIdl,
+		);
+		const resolvedField: FieldDef = {
+			...loc.rewrite.apkField,
+			typeExpr: resolvedTypeExpr,
+		};
+		const oldEntry = cur.slice(loc.range.start, loc.range.end);
+		const wasBinary = /\bbinary:\s*true\b|"binary":\s*true/.test(oldEntry);
+		const ref = emitTypeRefRaw(resolvedField.typeExpr);
+		const holdsTType11 =
+			ref.type === TType.STRING ||
+			ref.list === TType.STRING ||
+			ref.set === TType.STRING ||
+			ref.map === TType.STRING;
+		const binary = wasBinary && holdsTType11;
+		const replacement = emitFieldObject(resolvedField, "\t\t", binary) + "\n";
 		cur = cur.slice(0, loc.range.start) + replacement + cur.slice(loc.range.end);
 		appliedField++;
 	}
@@ -1679,7 +1833,7 @@ function applyRewrites(
  *  under that short name, and dropped when the two share too little to be the
  *  same type. `idl` is the extracted side; pass `null` to skip the check (there
  *  is nothing to check against before extraction has run). */
-function buildRpcCrossRefOverrides(
+export function buildRpcCrossRefOverrides(
 	servicesJson: Array<{
 		name: string;
 		clientClass: string;
@@ -1692,7 +1846,14 @@ function buildRpcCrossRefOverrides(
 	thrift: LineThrift,
 	idl: IDL | null = null,
 	minOverlap = DEFAULT_GATE_OPTIONS.minOverlap,
+	keyByJvmDesc: Map<string, string> | null = null,
 ): Record<string, string> {
+	const resolveClassKey = (jvmDesc: string): string => {
+		if (!jvmDesc) return "";
+		const mapped = keyByJvmDesc?.get(jvmDesc);
+		if (mapped) return mapped;
+		return jvmDesc.replace(/^L|;$/g, "").split("/").pop()!.replaceAll("$", "_");
+	};
 	const overrides: Record<string, string> = {};
 	for (const svc of servicesJson) {
 		for (const m of svc.methods) {
@@ -1702,24 +1863,20 @@ function buildRpcCrossRefOverrides(
 				names.push(`${svc.name}_${m.rpcName}_${suffix}`);
 				return names;
 			};
-			const argsClassShort = m.argsClass
-				? m.argsClass.replace(/^L|;$/g, "").split("/").pop()!.replaceAll("$", "_")
-				: "";
-			const resultClassShort = m.resultClass
-				? m.resultClass.replace(/^L|;$/g, "").split("/").pop()!.replaceAll("$", "_")
-				: "";
-			if (argsClassShort && !overrides[argsClassShort]) {
+			const argsClassKey = resolveClassKey(m.argsClass);
+			const resultClassKey = resolveClassKey(m.resultClass);
+			if (argsClassKey && !overrides[argsClassKey]) {
 				for (const candidate of tryNames("args")) {
 					if (thrift[candidate] && Array.isArray(thrift[candidate])) {
-						overrides[argsClassShort] = candidate;
+						overrides[argsClassKey] = candidate;
 						break;
 					}
 				}
 			}
-			if (resultClassShort && !overrides[resultClassShort]) {
+			if (resultClassKey && !overrides[resultClassKey]) {
 				for (const candidate of tryNames("result")) {
 					if (thrift[candidate] && Array.isArray(thrift[candidate])) {
-						overrides[resultClassShort] = candidate;
+						overrides[resultClassKey] = candidate;
 						break;
 					}
 				}
@@ -1772,22 +1929,8 @@ async function main() {
 	const classes = await loadAllClasses(args.smaliDir, args);
 	reportShadedInterfaces(classes);
 
-	// Build a map from struct short-name → source .smali path, used by the
-	// container element-type inference pass to locate each struct's sibling
-	// $StandardScheme.smali.
-	const pathByStruct = new Map<string, string>();
-	for (const c of classes) {
-		const short = c.name.split("/").pop()!.replaceAll("$", "_");
-		// Only register classes that look like Thrift structs (have TField
-		// calls) — buildIDL applies further filters but this is enough to
-		// avoid clobbering with unrelated classes.
-		if (c.enclosingClinit.tfieldCalls.length > 0 && !c.modifiers.has("enum")) {
-			if (!pathByStruct.has(short)) pathByStruct.set(short, c.filePath);
-		}
-	}
-
-	// Slice into (structs/enums) and report what we found before matching.
-	const idl = buildIDL(classes);
+	// Slice into (structs/enums) along with exact .smali paths and JVM-desc→key mapping.
+	const { idl, pathByStruct, keyByJvmDesc, realNameByStruct } = buildIDL(classes);
 	console.log();
 	console.log(`extracted IDL:`);
 	console.log(`  enums:   ${idl.enums.size}`);
@@ -1796,7 +1939,7 @@ async function main() {
 	// Refine container element types by parsing each struct's
 	// $StandardScheme.read() method. Without this pass list/set/map fields
 	// default to <string>; the read() body tells us the actual element type.
-	const refineResult = await refineContainerElements(idl, pathByStruct);
+	const refineResult = await refineContainerElements(idl, pathByStruct, keyByJvmDesc);
 	console.log(
 		`container element inference: refined ${refineResult.updated} field(s) across ${refineResult.structsTouched} struct(s)`,
 	);
@@ -1820,7 +1963,13 @@ async function main() {
 	if (args.servicesReport) {
 		try {
 			const svcJson = JSON.parse(await readFile(args.servicesReport, "utf8"));
-			overrides = buildRpcCrossRefOverrides(svcJson, thrift, idl, args.gates.minOverlap);
+			overrides = buildRpcCrossRefOverrides(
+				svcJson,
+				thrift,
+				idl,
+				args.gates.minOverlap,
+				keyByJvmDesc,
+			);
 			console.log(
 				`RPC cross-reference: ${Object.keys(overrides).length} obfuscated class(es) bound to linejs names via wire RPC`,
 			);
@@ -1832,7 +1981,7 @@ async function main() {
 	// Pre-flight verification: catch type mismatches in already-mapped fields.
 	// These never surface in computeDiff (which is additive only) but are the
 	// highest-risk silent-staleness bugs.
-	const mismatches = verifyMatches(idl, thrift, args.matchThreshold, overrides);
+	const mismatches = verifyMatches(idl, thrift, args.matchThreshold, overrides, realNameByStruct);
 	const totalMismatch = mismatches.fieldMismatches.length + mismatches.enumMismatches.length;
 	if (totalMismatch) {
 		console.error(`\n=== mismatches (APK ≠ linejs) ===`);
@@ -1851,7 +2000,7 @@ async function main() {
 		console.log(`\nno type/name/fid mismatches between APK and linejs`);
 	}
 
-	const rawDiff = computeDiff(idl, thrift, idx, overrides, args.matchThreshold);
+	const rawDiff = computeDiff(idl, thrift, idx, overrides, args.matchThreshold, realNameByStruct);
 
 	// Drop new-type entries with obfuscated synthetic names: they'd land in
 	// thrift.ts as anonymous noise. Existing-entry adds (struct field adds,
@@ -2079,8 +2228,21 @@ async function main() {
 				return (apkShapeCount.get(aKey) ?? 0) === 1;
 			};
 
+			const { enumMap, structMap } = matchIdlToLineThrift(
+				idl,
+				idx,
+				overrides,
+				args.matchThreshold,
+				realNameByStruct,
+			);
 			const skippedReasons: string[] = [];
 			const safeFieldMismatches = mismatches.fieldMismatches.filter((m) => {
+				if (m.kind === "name-differs-same-fid" && !args.rewriteFieldNames) {
+					skippedReasons.push(
+						`${m.struct.linejs}.${m.linejs.name} -> ${m.apk.name} — field rename behind --rewrite-field-names`,
+					);
+					return false;
+				}
 				const v = acceptRewrite(
 					m.match,
 					isUniqueShape(m.struct.linejs, m.struct.canonical),
@@ -2088,21 +2250,51 @@ async function main() {
 				);
 				if (!v.ok) {
 					skippedReasons.push(`${m.struct.linejs} (apk ${m.struct.canonical}) — ${v.reason}`);
+					return false;
 				}
-				return v.ok;
+				if (m.kind === "fid-differs-same-name") {
+					const lEntry = thrift[m.struct.linejs];
+					if (Array.isArray(lEntry) && (lEntry as LineStruct).some((f) => f.fid === m.apk.fid)) {
+						skippedReasons.push(
+							`${m.struct.linejs}.${m.apk.name} -> fid ${m.apk.fid} — target fid ${m.apk.fid} already exists in ${m.struct.linejs}`,
+						);
+						return false;
+					}
+				}
+				const apkStruct = idl.structs.get(m.struct.canonical);
+				const apkField = apkStruct?.fields.find((f) => f.fid === m.apk.fid);
+				if (apkField) {
+					const resolved = sanitizeUnresolvedRefs(
+						resolveRefName(apkField.typeExpr, enumMap, structMap, idl.typedefs),
+						idl,
+					);
+					const missing = findMissingRef(resolved, thrift);
+					if (missing) {
+						skippedReasons.push(
+							`${m.struct.linejs}.${m.apk.name} — unresolved struct ref ${missing} not in thrift.ts`,
+						);
+						return false;
+					}
+				}
+				return true;
 			});
 			const safeEnumMismatches = args.rewriteEnums
 				? mismatches.enumMismatches.filter((m) => m.enum.canonical === m.enum.linejs)
 				: [];
 			if (skippedReasons.length > 0) {
-				console.log(
-					`  (${skippedReasons.length} field mismatch(es) skipped — pairing evidence too weak)`,
-				);
+				console.log(`  (${skippedReasons.length} field mismatch(es) skipped)`);
 				for (const r of [...new Set(skippedReasons)].slice(0, 15)) {
 					console.log(`    ${r}`);
 				}
 			}
-			const result = applyRewrites(patched, safeFieldMismatches, safeEnumMismatches, idl);
+			const result = applyRewrites(
+				patched,
+				safeFieldMismatches,
+				safeEnumMismatches,
+				idl,
+				enumMap,
+				structMap,
+			);
 			patched = result.src;
 			console.log(`Rewrote ${result.appliedField} field + ${result.appliedEnum} enum mismatches`);
 			if (result.missed.length) {

@@ -41,8 +41,8 @@ node scripts\apk\sync_from_apk.ts --apk apks\jp.naver.line.android\<version>\bas
    register state, diff against `packages/types/thrift.ts`, apply (additive new
    entries) + (in-place rewrites for direct-name mismatches).
 3. **regenerate** `line_types.ts` via `scripts/thrift/gen_typedef.ts`.
-4. **fmt** `packages/types/`.
-5. **type-check + test** to confirm linejs still compiles.
+4. **fmt** `packages/types/` and `struct.ts`.
+5. **type-check + test** (`packages/linejs` tests and `pnpm run test:scripts`) to confirm linejs still compiles and regeneration stays clean.
 
 ## What the extractor does and does _not_ auto-apply
 
@@ -65,8 +65,9 @@ there are three grades of evidence:
 | new struct field, struct matched at tier B                          | only above `--min-overlap` (0.6) **and** sharing ≥ `--min-shared-fields` (3) names                | the RPC binding is asserted by short name, so it carries an add only once the content agrees and the structs are wide enough for agreement to mean something                    |
 | new struct field, struct matched at tier C                          | **no** (reported)                                                                                 | an add invents a slot on the pairing alone. A wrong one writes a field no LINE build ever sent — this is how `establishE2EESession_args` was proposed three coin-balance fields |
 | new type (enum / struct)                                            | yes (canonical names only)                                                                        | additive                                                                                                                                                                        |
-| field ttype / fid / name change at tier A                           | yes                                                                                               | high confidence                                                                                                                                                                 |
-| field change at tier B/C                                            | only above `--min-overlap` (0.6), and tier C also needs a field-name set unique on **both** sides | uniqueness alone is not enough: two structs with disjoint field names are each unique                                                                                           |
+| field ttype / fid change at tier A                                  | yes                                                                                               | high confidence                                                                                                                                                                 |
+| field ttype / fid change at tier B/C                                | only above `--min-overlap` (0.6), and tier C also needs a field-name set unique on **both** sides | uniqueness alone is not enough: two structs with disjoint field names are each unique                                                                                           |
+| field rename (`name-differs-same-fid`)                              | **no** by default (`--rewrite-field-names` opts in)                                               | preserves published TypeScript property names (e.g. `PurchaseOrder.enableLinePointAutoExchange`) while wire fid/type remain unchanged                                           |
 | any field change across disjoint field-name sets                    | **no**, at every tier                                                                             | disjoint names refute the premise that these are the same struct                                                                                                                |
 | enum value rename                                                   | **no** by default (`--rewrite-enums` opts in)                                                     | high false-positive rate on small enums                                                                                                                                         |
 | obfuscated R8-synthetic class names (`a`, `j4`, …) as _new_ entries | **no**                                                                                            | adds noise without a canonical name                                                                                                                                             |
@@ -96,13 +97,13 @@ itself.
 
 For class names, the extractor uses what the APK retained:
 
-- Canonical packages (`com.linecorp.square.protocol.thrift.*`) are unobfuscated,
-  so structs there match linejs entries by direct name.
-- Heavily-obfuscated packages (e.g. `fh8.u6` = `ChatRoomBGM`) match linejs
-  entries through content-based Jaccard on field-name sets, with collision
-  resolution: each linejs target keeps only the highest-scoring APK candidate to
-  prevent dozens of small `*_args/_result` classes from collapsing onto one
-  linejs entry.
+- Canonical, non-colliding packages (`com.linecorp.square.protocol.thrift.*`) are
+  unobfuscated, so structs there keep short names and match linejs entries directly.
+- Obfuscated or colliding short names keep their package-qualified FQCN key
+  (e.g. `w85/g`, `x75/m`, `fh8/u6`) instead of collapsing onto a single short name,
+  then match linejs entries via RPC cross-reference or content-based Jaccard on
+  field-name sets with Stage-2 1:1 collision resolution so each linejs target keeps
+  only its highest-priority / highest-scoring APK candidate.
 
 Inner class prefixes are preserved (`SquareService$sendMessage_args` → linejs's
 `SquareService_sendMessage_args`) so methods of different services don't collide

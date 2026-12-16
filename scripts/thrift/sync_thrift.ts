@@ -874,61 +874,6 @@ function jaccard(a: Iterable<string>, b: Iterable<string>): number {
 	return union === 0 ? 1 : inter / union;
 }
 
-function findEnumMatch(
-	canonical: EnumDef,
-	idx: LineIndex,
-	overrides: Record<string, string>,
-	threshold: number,
-): string | null {
-	const override = overrides[canonical.name];
-	if (override) {
-		// Honor only if the override target is actually an enum on the linejs
-		// side. Otherwise we'd map an APK enum onto a linejs struct entry
-		// and try to splice enum value adds into a `[ ... ]` block.
-		const target = idx.byName.get(override);
-		if (target && isLineEnum(target)) return override;
-	}
-	const direct = idx.byName.get(canonical.name);
-	if (direct && isLineEnum(direct)) return canonical.name;
-	const myMembers = canonical.members.map((m) => m.name);
-	let best: { name: string; score: number } | null = null;
-	for (const [name, v] of idx.byName) {
-		if (!isLineEnum(v)) continue;
-		const score = jaccard(myMembers, Object.values(v));
-		if (!best || score > best.score) best = { name, score };
-	}
-	if (best && best.score >= threshold) return best.name;
-	return null;
-}
-
-function findStructMatch(
-	canonical: StructDef,
-	idx: LineIndex,
-	overrides: Record<string, string>,
-	threshold: number,
-): string | null {
-	const override = overrides[canonical.name];
-	if (override) {
-		// Symmetric guard: only follow the override if the target is a struct.
-		const target = idx.byName.get(override);
-		if (target && !isLineEnum(target)) return override;
-	}
-	const direct = idx.byName.get(canonical.name);
-	if (direct && !isLineEnum(direct)) return canonical.name;
-	const myFields = canonical.fields.map((f) => f.name);
-	let best: { name: string; score: number } | null = null;
-	for (const [name, v] of idx.byName) {
-		if (isLineEnum(v)) continue;
-		const score = jaccard(
-			myFields,
-			(v as LineStruct).map((f) => f.name),
-		);
-		if (!best || score > best.score) best = { name, score };
-	}
-	if (best && best.score >= threshold) return best.name;
-	return null;
-}
-
 // =========================================================================
 // Diff
 // =========================================================================
@@ -957,26 +902,226 @@ export interface Diff {
 	newTypes: NewType[];
 }
 
-// Resolve a canonical TypeExpr's outer ref (if any) to the linejs name.
-function resolveRefName(
+// Resolve a canonical TypeExpr's refs (including inside containers) to linejs names.
+export function resolveRefName(
 	expr: TypeExpr,
 	enumMap: Map<string, string>,
 	structMap: Map<string, string>,
 	typedefs: Map<string, TypedefDef>,
 	seen = new Set<string>(),
 ): TypeExpr {
-	if (expr.kind !== "ref") return expr;
-	if (seen.has(expr.name)) return expr;
-	seen.add(expr.name);
-	const e = enumMap.get(expr.name);
-	if (e) return { ...expr, name: e };
-	const s = structMap.get(expr.name);
-	if (s) return { ...expr, name: s };
-	const td = typedefs.get(expr.name);
-	if (td) {
-		return resolveRefName(td.typeExpr, enumMap, structMap, typedefs, seen);
+	switch (expr.kind) {
+		case "primitive":
+			return expr;
+		case "ref": {
+			if (seen.has(expr.name)) return expr;
+			const nextSeen = new Set(seen);
+			nextSeen.add(expr.name);
+			const e = enumMap.get(expr.name);
+			if (e) return { ...expr, name: e };
+			const s = structMap.get(expr.name);
+			if (s) return { ...expr, name: s };
+			const td = typedefs.get(expr.name);
+			if (td) {
+				return resolveRefName(td.typeExpr, enumMap, structMap, typedefs, nextSeen);
+			}
+			return expr;
+		}
+		case "list":
+			return {
+				...expr,
+				elem: resolveRefName(expr.elem, enumMap, structMap, typedefs, new Set(seen)),
+			};
+		case "set":
+			return {
+				...expr,
+				elem: resolveRefName(expr.elem, enumMap, structMap, typedefs, new Set(seen)),
+			};
+		case "map":
+			return {
+				...expr,
+				key: resolveRefName(expr.key, enumMap, structMap, typedefs, new Set(seen)),
+				value: resolveRefName(expr.value, enumMap, structMap, typedefs, new Set(seen)),
+			};
 	}
-	return expr;
+}
+
+/**
+ * Sanitize unresolved FQCN refs (containing `/`) before writing into thrift.ts:
+ * unresolved enums collapse to wire `i32`, while unresolved struct names replace
+ * `/` with `_` so `gen_typedef.ts` emits `any` instead of invalid identifiers.
+ */
+export function sanitizeUnresolvedRefs(expr: TypeExpr, idl: IDL): TypeExpr {
+	switch (expr.kind) {
+		case "primitive":
+			return expr;
+		case "ref": {
+			if (!expr.name.includes("/")) return expr;
+			if (idl.enums.has(expr.name)) {
+				return { kind: "primitive", ttype: TType.I32, raw: "i32" };
+			}
+			return { ...expr, name: expr.name.replaceAll("/", "_") };
+		}
+		case "list":
+			return { ...expr, elem: sanitizeUnresolvedRefs(expr.elem, idl) };
+		case "set":
+			return { ...expr, elem: sanitizeUnresolvedRefs(expr.elem, idl) };
+		case "map":
+			return {
+				...expr,
+				key: sanitizeUnresolvedRefs(expr.key, idl),
+				value: sanitizeUnresolvedRefs(expr.value, idl),
+			};
+	}
+}
+
+const PLACEHOLDER_NAME_RE = /^[A-Za-z]{1,4}\d*(_[A-Za-z0-9]+)?$|EnumC\d+|_C\d+[a-z]\d*$/;
+
+/** Return true when an APK struct's recovered `toString()` name clearly
+ *  identifies a different canonical type than a candidate `linejs` struct.
+ *  Placeholder/R8 names on either side and service-prefixed `_args` names
+ *  are never treated as conflicts. */
+export function realNameConflicts(apkRealName: string | undefined, linejsName: string): boolean {
+	if (!apkRealName) return false;
+	if (PLACEHOLDER_NAME_RE.test(apkRealName) || PLACEHOLDER_NAME_RE.test(linejsName)) {
+		return false;
+	}
+	if (
+		apkRealName === linejsName ||
+		linejsName.endsWith(`_${apkRealName}`) ||
+		apkRealName.endsWith(`_${linejsName}`)
+	) {
+		return false;
+	}
+	return true;
+}
+
+interface MatchCandidate {
+	apkName: string;
+	linejsName: string;
+	priority: number;
+	score: number;
+}
+
+function isBetterMatch(a: MatchCandidate, b: MatchCandidate): boolean {
+	if (a.priority !== b.priority) return a.priority > b.priority;
+	if (a.score !== b.score) return a.score > b.score;
+	return a.apkName < b.apkName;
+}
+
+function resolveKindMatches<T extends { name: string }>(
+	items: Iterable<T>,
+	isTargetKind: (v: LineEnum | LineStruct) => boolean,
+	getIdlNames: (item: T) => string[],
+	getLineNames: (v: LineEnum | LineStruct) => string[],
+	idx: LineIndex,
+	overrides: Record<string, string>,
+	threshold: number,
+	canPair?: (apkName: string, linejsName: string) => boolean,
+): { matched: Map<string, string>; losing: Map<string, string> } {
+	const cands: MatchCandidate[] = [];
+	for (const item of items) {
+		const myNames = getIdlNames(item);
+		const override = overrides[item.name];
+		if (override) {
+			const target = idx.byName.get(override);
+			if (target && isTargetKind(target)) {
+				cands.push({
+					apkName: item.name,
+					linejsName: override,
+					priority: 3,
+					score: jaccard(myNames, getLineNames(target)),
+				});
+				continue;
+			}
+		}
+		const direct = idx.byName.get(item.name);
+		if (direct && isTargetKind(direct)) {
+			cands.push({
+				apkName: item.name,
+				linejsName: item.name,
+				priority: 2,
+				score: 1,
+			});
+			continue;
+		}
+		let best: { name: string; score: number } | null = null;
+		for (const [name, v] of idx.byName) {
+			if (!isTargetKind(v)) continue;
+			if (canPair && !canPair(item.name, name)) continue;
+			const score = jaccard(myNames, getLineNames(v));
+			if (!best || score > best.score || (score === best.score && name < best.name)) {
+				best = { name, score };
+			}
+		}
+		if (best && best.score >= threshold) {
+			cands.push({
+				apkName: item.name,
+				linejsName: best.name,
+				priority: 1,
+				score: best.score,
+			});
+		}
+	}
+
+	const bestByLinejs = new Map<string, MatchCandidate>();
+	for (const c of cands) {
+		const cur = bestByLinejs.get(c.linejsName);
+		if (!cur || isBetterMatch(c, cur)) {
+			bestByLinejs.set(c.linejsName, c);
+		}
+	}
+	const matched = new Map<string, string>();
+	const losing = new Map<string, string>();
+	for (const c of cands) {
+		if (bestByLinejs.get(c.linejsName) === c) {
+			matched.set(c.apkName, c.linejsName);
+		} else {
+			losing.set(c.apkName, c.linejsName);
+		}
+	}
+	return { matched, losing };
+}
+
+export function matchIdlToLineThrift(
+	idl: IDL,
+	idx: LineIndex,
+	overrides: Record<string, string>,
+	threshold: number,
+	realNameByStruct?: Map<string, string>,
+): {
+	enumMap: Map<string, string>;
+	structMap: Map<string, string>;
+	losingEnums: Map<string, string>;
+	losingStructs: Map<string, string>;
+} {
+	const enumRes = resolveKindMatches(
+		idl.enums.values(),
+		(v) => isLineEnum(v),
+		(e) => e.members.map((m) => m.name),
+		(v) => Object.values(v as LineEnum),
+		idx,
+		overrides,
+		threshold,
+	);
+	const structRes = resolveKindMatches(
+		idl.structs.values(),
+		(v) => !isLineEnum(v),
+		(s) => s.fields.map((f) => f.name),
+		(v) => (v as LineStruct).map((f) => f.name),
+		idx,
+		overrides,
+		threshold,
+		realNameByStruct
+			? (apkName, linejsName) => !realNameConflicts(realNameByStruct.get(apkName), linejsName)
+			: undefined,
+	);
+	return {
+		enumMap: enumRes.matched,
+		structMap: structRes.matched,
+		losingEnums: enumRes.losing,
+		losingStructs: structRes.losing,
+	};
 }
 
 export function computeDiff(
@@ -985,23 +1130,22 @@ export function computeDiff(
 	idx: LineIndex,
 	overrides: Record<string, string>,
 	threshold: number,
+	realNameByStruct?: Map<string, string>,
 ): Diff {
 	const diff: Diff = { enumValueAdds: [], structFieldAdds: [], newTypes: [] };
 
-	// First pass: map canonical -> linejs for enums and structs (for type-ref resolution).
-	const enumMap = new Map<string, string>();
-	const structMap = new Map<string, string>();
-	for (const e of idl.enums.values()) {
-		const m = findEnumMatch(e, idx, overrides, threshold);
-		if (m) enumMap.set(e.name, m);
-	}
-	for (const s of idl.structs.values()) {
-		const m = findStructMatch(s, idx, overrides, threshold);
-		if (m) structMap.set(s.name, m);
-	}
+	// First pass: map canonical -> linejs (1:1 Stage-2 resolved) for enums and structs.
+	const { enumMap, structMap, losingEnums, losingStructs } = matchIdlToLineThrift(
+		idl,
+		idx,
+		overrides,
+		threshold,
+		realNameByStruct,
+	);
 
 	// Enums: add missing members
 	for (const canonical of idl.enums.values()) {
+		if (losingEnums.has(canonical.name)) continue;
 		const matched = enumMap.get(canonical.name);
 		if (!matched) {
 			diff.newTypes.push({
@@ -1028,12 +1172,22 @@ export function computeDiff(
 
 	// Structs: add missing fields
 	for (const canonical of idl.structs.values()) {
+		if (losingStructs.has(canonical.name)) continue;
 		const matched = structMap.get(canonical.name);
 		if (!matched) {
 			diff.newTypes.push({
 				canonicalName: canonical.name,
 				kind: "struct",
-				structDef: canonical,
+				structDef: {
+					...canonical,
+					fields: canonical.fields.map((f) => ({
+						...f,
+						typeExpr: sanitizeUnresolvedRefs(
+							resolveRefName(f.typeExpr, enumMap, structMap, idl.typedefs),
+							idl,
+						),
+					})),
+				},
 			});
 			continue;
 		}
@@ -1043,7 +1197,10 @@ export function computeDiff(
 		for (const f of canonical.fields) {
 			if (existingFids.has(f.fid)) continue;
 			if (existingNames.has(f.name)) continue;
-			const resolved = resolveRefName(f.typeExpr, enumMap, structMap, idl.typedefs);
+			const resolved = sanitizeUnresolvedRefs(
+				resolveRefName(f.typeExpr, enumMap, structMap, idl.typedefs),
+				idl,
+			);
 			diff.structFieldAdds.push({
 				structName: matched,
 				canonicalName: canonical.name,

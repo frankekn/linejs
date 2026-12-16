@@ -255,12 +255,27 @@ function analyseClientMethod(
 			continue;
 		}
 		const iv =
-			/^invoke-virtual\s+\{([^}]+)\},\s+L[^;]+;->\w+\(Ljava\/lang\/String;L[^)]+;\)V$/.exec(line);
+			/^invoke-virtual(?:\/range)?\s+\{([^}]+)\},\s+L[^;]+;->\w+\(Ljava\/lang\/String;L[^)]+;\)V$/.exec(
+				line,
+			);
 		if (iv) {
-			const callRegs = iv[1].split(",").map((s) => s.trim());
-			// {receiver, nameReg, tbaseReg}
-			if (callRegs.length >= 2) {
-				const nameReg = callRegs[1];
+			const rawRegs = iv[1].trim();
+			const range = /^([vp])(\d+)\s+\.\.\s+([vp])(\d+)$/.exec(rawRegs);
+			let nameReg: string | null = null;
+			if (range) {
+				const startNum = Number(range[2]);
+				const endNum = Number(range[4]);
+				if (range[1] === range[3] && endNum - startNum >= 1) {
+					nameReg = `${range[1]}${startNum + 1}`;
+				}
+			} else {
+				const callRegs = rawRegs.split(",").map((s) => s.trim());
+				// {receiver, nameReg, tbaseReg}
+				if (callRegs.length >= 2) {
+					nameReg = callRegs[1];
+				}
+			}
+			if (nameReg) {
 				const v = regs.get(nameReg);
 				if (v && v.kind === "string" && !rpcNameFromString) {
 					rpcNameFromString = v.value;
@@ -294,13 +309,20 @@ function analyseClientMethod(
  *  recv methods). The class letter rotates between builds (observed `p` in
  *  26.6.2) so name-based detection isn't viable. */
 async function locateThriftServiceClient(dir: string): Promise<string | null> {
-	const tryDirs = [
-		`${dir}/smali_classes5/org/apache/thrift`,
-		`${dir}/smali_classes4/org/apache/thrift`,
-		`${dir}/smali_classes6/org/apache/thrift`,
-		`${dir}/smali_classes3/org/apache/thrift`,
-		`${dir}/smali/org/apache/thrift`,
-	];
+	let tryDirs: string[];
+	try {
+		const rootEntries = await readdir(dir, { withFileTypes: true });
+		tryDirs = rootEntries
+			.filter((d) => d.isDirectory() && /^smali(?:_classes(\d+))?$/.test(d.name))
+			.sort((a, b) => {
+				const na = /^smali_classes(\d+)$/.exec(a.name)?.[1];
+				const nb = /^smali_classes(\d+)$/.exec(b.name)?.[1];
+				return (na ? Number(na) : 1) - (nb ? Number(nb) : 1);
+			})
+			.map((d) => `${dir}/${d.name}/org/apache/thrift`);
+	} catch {
+		return null;
+	}
 	for (const d of tryDirs) {
 		try {
 			for (const e of await readdir(d, { withFileTypes: true })) {

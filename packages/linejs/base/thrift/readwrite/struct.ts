@@ -728,6 +728,7 @@ export function AddProductToSubscriptionSlotRequest(
 				[8, 1, Ob1_O0(param.productType)],
 				[11, 2, param.productId],
 				[11, 3, param.oldProductId],
+				[8, 4, param.subscriptionService],
 			];
 }
 export function AddThemeToSubscriptionSlotRequest(
@@ -4668,7 +4669,12 @@ export function GetSubscriptionPlansRequest(
 export function Ob1_C12618e0(param?: PartialDeep<LINETypes.Ob1_C12618e0> | undefined): NestedArray {
 	return typeof param === "undefined"
 		? []
-		: [, [11, 2, param.continuationToken], [8, 3, param.limit], [8, 4, Ob1_O0(param.productType)]];
+		: [
+				[8, 1, param.subscriptionService],
+				[11, 2, param.continuationToken],
+				[8, 3, param.limit],
+				[8, 4, Ob1_O0(param.productType)],
+			];
 }
 export function GetSubscriptionStatusRequest(
 	param?: PartialDeep<LINETypes.GetSubscriptionStatusRequest> | undefined,

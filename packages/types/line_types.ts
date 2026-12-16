@@ -7745,7 +7745,7 @@ export interface AddProductToSubscriptionSlotRequest {
 	productType: Ob1_O0;
 	productId: string;
 	oldProductId: string;
-	subscriptionService: any;
+	subscriptionService: number;
 }
 
 export interface AddProductToSubscriptionSlotResponse {
@@ -8366,7 +8366,7 @@ export interface CategoryName {
 
 export interface ChangeSubscriptionRequest {
 	billingItemId: string;
-	subscriptionService: any;
+	subscriptionService: number;
 	storeCode: Ob1_K1;
 }
 
@@ -9309,7 +9309,7 @@ export interface FontMeta {
 	id: string;
 	name: string;
 	displayName: string;
-	type: any;
+	type: number;
 	font: FileMeta;
 	fontSubset: FileMeta;
 	expiresAtMillis: Int64;
@@ -11974,7 +11974,7 @@ export interface Ob1_C12606a0 {}
 export interface Ob1_C12608b {}
 
 export interface Ob1_C12618e0 {
-	subscriptionService: any;
+	subscriptionService: number;
 	continuationToken: string;
 	limit: number;
 	productType: Ob1_O0;
@@ -12037,7 +12037,7 @@ export interface Ob1_U {
 	productType: Ob1_O0;
 	continuationToken: string;
 	limit: number;
-	subscriptionService: any;
+	subscriptionService: number;
 	sortType: Ob1_V1;
 }
 
@@ -14623,7 +14623,7 @@ export interface SubscriptionState {
 
 export interface SubscriptionStatus {
 	billingItemId: string;
-	subscriptionService: any;
+	subscriptionService: number;
 	period: string;
 	localizedName: string;
 	freeTrial: boolean;
@@ -21120,3 +21120,7 @@ export type SquareThreadMemberAttribute = 1 | "MEMBERSHIP_STATE";
 export type SquareUserSettingsAttribute = 1 | "LIVE_TALK_NOTIFICATION";
 
 export type StatusBadge = 1 | "LIVETALK_ONAIR";
+
+export interface RequestDeletePaidSquareRequest {
+	squareMid: string;
+}

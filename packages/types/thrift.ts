@@ -3907,7 +3907,7 @@ export const Thrift: LooseType = {
 		{
 			fid: 4,
 			name: "subscriptionService",
-			struct: "Ob1_S1",
+			type: 8,
 		},
 	],
 	AddProductToSubscriptionSlotResponse: [
@@ -5813,7 +5813,7 @@ export const Thrift: LooseType = {
 		{
 			fid: 2,
 			name: "subscriptionService",
-			struct: "Ob1_S1",
+			type: 8,
 		},
 		{
 			fid: 3,
@@ -8636,7 +8636,7 @@ export const Thrift: LooseType = {
 		{
 			fid: 4,
 			name: "type",
-			struct: "VR0_WR0_a",
+			type: 8,
 		},
 		{
 			fid: 5,
@@ -16121,7 +16121,7 @@ export const Thrift: LooseType = {
 		{
 			fid: 1,
 			name: "subscriptionService",
-			struct: "Ob1_S1",
+			type: 8,
 		},
 		{
 			fid: 2,
@@ -16269,7 +16269,7 @@ export const Thrift: LooseType = {
 		{
 			fid: 4,
 			name: "subscriptionService",
-			struct: "Ob1_S1",
+			type: 8,
 		},
 		{
 			fid: 5,
@@ -24347,7 +24347,7 @@ export const Thrift: LooseType = {
 		{
 			fid: 2,
 			name: "subscriptionService",
-			struct: "Ob1_S1",
+			type: 8,
 		},
 		{
 			fid: 3,
@@ -39452,6 +39452,13 @@ export const Thrift: LooseType = {
 	StatusBadge: {
 		"1": "LIVETALK_ONAIR",
 	},
+	RequestDeletePaidSquareRequest: [
+		{
+			fid: 1,
+			name: "squareMid",
+			type: 11,
+		},
+	],
 };
 export function parseEnum(name: string, value: number | string): string | null {
 	return (Thrift as LooseType)[name][value] ?? null;

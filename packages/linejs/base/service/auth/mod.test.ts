@@ -147,3 +147,168 @@ Deno.test("a completed refresh persists rotated credentials before cancellation 
 	assertEquals(store.get("expire"), "4600");
 	assertEquals(client.authToken, "at-new");
 });
+
+Deno.test("concurrent tryRefreshToken calls share one refresh request", async () => {
+	const store = new Map<string, string>([["refreshToken", "rt-old"]]);
+	let calls = 0;
+	let release!: (res: unknown) => void;
+	const pending = new Promise((r) => release = r);
+	const client = {
+		authToken: "at-old",
+		config: { timeout: 10_000 },
+		emit() {},
+		storage: {
+			get: (key: string) => Promise.resolve(store.get(key) ?? null),
+			set(key: string, value: string) {
+				store.set(key, String(value));
+				return Promise.resolve();
+			},
+		},
+		request: {
+			request() {
+				calls++;
+				return pending;
+			},
+		},
+	};
+	const auth = new AuthService(client as never);
+	const first = auth.tryRefreshToken(undefined, "at-old");
+	const second = auth.tryRefreshToken(undefined, "at-old");
+	release({
+		accessToken: "at-new",
+		refreshToken: "rt-new",
+		tokenIssueTimeEpochSec: 1000,
+		durationUntilRefreshInSec: 3600,
+	});
+	await Promise.all([first, second]);
+	assertEquals(calls, 1);
+	assertEquals(client.authToken, "at-new");
+	assertEquals(store.get("refreshToken"), "rt-new");
+});
+
+Deno.test("tryRefreshToken skips refresh when failedAuthToken already rotated", async () => {
+	const stub = makeStubClient(true);
+	let calls = 0;
+	stub.client.request.request = () => {
+		calls++;
+		return Promise.reject(new Error("should not refresh"));
+	};
+	stub.client.authToken = "at-new";
+	const auth = new AuthService(stub.client as never);
+
+	await auth.tryRefreshToken(undefined, "at-old");
+
+	assertEquals(calls, 0);
+	assertEquals(stub.client.authToken, "at-new");
+});
+
+Deno.test("waiter takes over cleanly if leader aborts before rotating", async () => {
+	const leader = new AbortController();
+	const reason = new DOMException("leader stopped", "AbortError");
+	const store = new Map<string, string>([["refreshToken", "rt-old"]]);
+	let calls = 0;
+	let firstStarted!: () => void;
+	const ready = new Promise<void>((r) => firstStarted = r);
+	const client = {
+		authToken: "at-old",
+		config: { timeout: 10_000 },
+		emit() {},
+		storage: {
+			get: (key: string) => Promise.resolve(store.get(key) ?? null),
+			set(key: string, value: string) {
+				store.set(key, String(value));
+				return Promise.resolve();
+			},
+		},
+		request: {
+			request(
+				_value: unknown,
+				_method: string,
+				_protocol: unknown,
+				_parse: unknown,
+				_path: unknown,
+				_headers: unknown,
+				_timeout: unknown,
+				signal?: AbortSignal,
+			) {
+				calls++;
+				if (calls === 1) {
+					firstStarted();
+					return new Promise((_resolve, reject) => {
+						signal?.addEventListener("abort", () => reject(signal.reason), {
+							once: true,
+						});
+					});
+				}
+				return Promise.resolve({
+					accessToken: "at-new",
+					refreshToken: "rt-new",
+					tokenIssueTimeEpochSec: 1000,
+					durationUntilRefreshInSec: 3600,
+				});
+			},
+		},
+	};
+	const auth = new AuthService(client as never);
+	const p1 = auth.tryRefreshToken(leader.signal, "at-old");
+	await ready;
+	const p2 = auth.tryRefreshToken(undefined, "at-old");
+	leader.abort(reason);
+	try {
+		await p1;
+		throw new Error("leader should reject");
+	} catch (error) {
+		assertStrictEquals(error, reason);
+	}
+	await p2;
+	assertEquals(calls, 2);
+	assertEquals(client.authToken, "at-new");
+});
+
+Deno.test("waiter resolves without duplicate refresh if leader aborts after persisting rotation", async () => {
+	const leader = new AbortController();
+	const reason = new DOMException("leader listener stopped", "AbortError");
+	const store = new Map<string, string>([["refreshToken", "rt-old"]]);
+	let calls = 0;
+	let release!: (res: unknown) => void;
+	const gate = new Promise((r) => release = r);
+	const client = {
+		authToken: "at-old",
+		config: { timeout: 10_000 },
+		emit(event: string) {
+			if (event === "update:authtoken") leader.abort(reason);
+		},
+		storage: {
+			get: (key: string) => Promise.resolve(store.get(key) ?? null),
+			set(key: string, value: string) {
+				store.set(key, String(value));
+				return Promise.resolve();
+			},
+		},
+		request: {
+			request() {
+				calls++;
+				return gate;
+			},
+		},
+	};
+	const auth = new AuthService(client as never);
+	const p1 = auth.tryRefreshToken(leader.signal, "at-old");
+	await Promise.resolve();
+	const p2 = auth.tryRefreshToken(undefined, "at-old");
+	release({
+		accessToken: "at-new",
+		refreshToken: "rt-new",
+		tokenIssueTimeEpochSec: 1000,
+		durationUntilRefreshInSec: 3600,
+	});
+	try {
+		await p1;
+		throw new Error("leader should report listener cancellation");
+	} catch (error) {
+		assertStrictEquals(error, reason);
+	}
+	await p2;
+	assertEquals(calls, 1);
+	assertEquals(client.authToken, "at-new");
+});

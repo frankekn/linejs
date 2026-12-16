@@ -135,6 +135,7 @@ export class RequestClient {
 			...this.getHeader(overrideMethod),
 			...appendHeaders,
 		};
+		const requestAuthToken = headers["x-line-access"] ?? this.client.authToken;
 
 		this.client.log("writeThrift", {
 			value,
@@ -276,7 +277,7 @@ export class RequestClient {
 
 		if (isRefresh && !isReRequest) {
 			signal?.throwIfAborted();
-			await this.client.auth.tryRefreshToken(signal);
+			await this.client.auth.tryRefreshToken(signal, requestAuthToken);
 			signal?.throwIfAborted();
 			return this.requestCore(
 				path,

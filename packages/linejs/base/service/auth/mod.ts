@@ -17,14 +17,66 @@ export class AuthService implements BaseService {
 	protocolType: ProtocolKey = 4;
 	requestPath = "/AS4";
 	errorName = "AuthServiceError";
+	#refreshInFlight: {
+		promise: Promise<void>;
+		signal?: AbortSignal;
+	} | null = null;
 	constructor(client: BaseClient) {
 		this.client = client;
 	}
 
 	/**
-	 * @description Try to refresh token.
+	 * @description Try to refresh token. Single-flights concurrent callers and
+	 * skips redundant refreshes when `failedAuthToken` already rotated.
 	 */
-	public async tryRefreshToken(signal?: AbortSignal) {
+	public async tryRefreshToken(
+		signal?: AbortSignal,
+		failedAuthToken?: string,
+	): Promise<void> {
+		while (true) {
+			signal?.throwIfAborted();
+			if (
+				failedAuthToken !== undefined &&
+				this.client.authToken &&
+				this.client.authToken !== failedAuthToken
+			) {
+				return;
+			}
+			const existing = this.#refreshInFlight;
+			if (existing) {
+				const tokenAtJoin = this.client.authToken;
+				try {
+					await abortable(() => existing.promise, signal);
+					return;
+				} catch (error) {
+					if (signal?.aborted) throw error;
+					if (existing.signal?.aborted) {
+						if (
+							tokenAtJoin &&
+							this.client.authToken &&
+							this.client.authToken !== tokenAtJoin
+						) {
+							return;
+						}
+						continue;
+					}
+					throw error;
+				}
+			}
+			const entry: { promise: Promise<void>; signal?: AbortSignal } = {
+				promise: Promise.resolve(),
+				signal,
+			};
+			entry.promise = this.#runRefreshToken(signal).finally(() => {
+				if (this.#refreshInFlight === entry) this.#refreshInFlight = null;
+			});
+			this.#refreshInFlight = entry;
+			await entry.promise;
+			return;
+		}
+	}
+
+	async #runRefreshToken(signal?: AbortSignal): Promise<void> {
 		const refreshToken = await abortable(
 			() => this.client.storage.get("refreshToken"),
 			signal,

@@ -179,8 +179,9 @@ export class Polling {
 					if (push.conns[0] === conn) push.releaseConn(conn);
 				}
 				if (push.consumeTokenRefresh() && this.client.authToken) {
+					const tokenAtSignOn = push.authToken ?? undefined;
 					try {
-						await this.client.auth.tryRefreshToken();
+						await this.client.auth.tryRefreshToken(undefined, tokenAtSignOn);
 					} catch (error) {
 						this.#reportFailure("LegyPusherError_refresh", error);
 						const errObj = error as {
@@ -191,11 +192,16 @@ export class Polling {
 						const text = `${String(errObj?.name ?? "")} ${
 							String(errObj?.message ?? "")
 						} ${String(errObj?.data?.code ?? "")}`;
+						if (/\b(ABUSE_BLOCK|BANNED|EXCESSIVE_ACCESS)\b/.test(text)) {
+							break;
+						}
 						if (
-							/\b(ABUSE_BLOCK|BANNED|EXCESSIVE_ACCESS|RefreshError|NOT_AUTHORIZED_DEVICE|AUTHENTICATION_FAILED|V3_TOKEN_CLIENT_LOGGED_OUT)\b/
+							/\b(RefreshError|NOT_AUTHORIZED_DEVICE|AUTHENTICATION_FAILED|V3_TOKEN_CLIENT_LOGGED_OUT)\b/
 								.test(text)
 						) {
-							delete this.client.authToken;
+							if (!tokenAtSignOn || this.client.authToken === tokenAtSignOn) {
+								delete this.client.authToken;
+							}
 							break;
 						}
 					}

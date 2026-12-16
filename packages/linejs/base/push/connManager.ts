@@ -413,7 +413,9 @@ export class ConnManager {
 						if (PERMANENT_AUTH_SIGN_ON_CODES.has(code)) {
 							this.#signOnFailed(res.e.code);
 							void owner?.close();
-							delete this.client.authToken;
+							if (!this.authToken || this.client.authToken === this.authToken) {
+								delete this.client.authToken;
+							}
 							if (code === "NOT_AUTHORIZED_DEVICE") {
 								this.client.emit("end", this.client.profile!);
 							}

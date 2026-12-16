@@ -2,19 +2,32 @@
  * @description Use to generate service from `ThriftRenameParser.def`
  * Warning: messy code
  */
-import * as path_ from "https://deno.land/std@0.79.0/path/mod.ts";
+import { fileURLToPath } from "node:url";
 import { Thrift as _Thrift } from "../../packages/types/thrift.ts";
+
+type ThriftField = {
+	fid: number;
+	name: string;
+	binary?: boolean;
+	type?: number;
+	struct?: string;
+	list?: string | number;
+	set?: string | number;
+	map?: string | number;
+	key?: number;
+};
+
+type ThriftDict = Record<string, ThriftField[] | Record<string, string>>;
+
 export function main(
-	Thrift: Record<string, any[] | Record<string, string>> = _Thrift,
+	Thrift: ThriftDict = _Thrift,
 	path?: string,
 ) {
 	const argList: string[] = [];
 	const structList: string[] = [];
 	const result = [`
     import * as LINETypes from "@frankekn/linejs-types"
-    import {
-        type NestedArray,
-    } from "../mod.ts";
+    import type { NestedArray } from "../mod.ts";
     function map<V>(
         call: (value: V) => NestedArray | number,
         value: Record<string, V> | undefined | null,
@@ -54,19 +67,7 @@ export function main(
 			result.push(struct(name));
 		}
 	}
-	function field(
-		data: {
-			fid: string;
-			name: string;
-			binary?: boolean;
-			type?: number;
-			struct?: string;
-			list?: string | number;
-			set?: string | number;
-			map?: string | number;
-			key?: number;
-		},
-	): string {
+	function field(data: ThriftField): string {
 		if (typeof data.type !== "undefined") {
 			return data.binary
 				? `[${data.type}, ${data.fid}, param.${data.name} as string | Buffer | undefined]`
@@ -103,12 +104,12 @@ export function main(
 	}
 	function struct(name: string): string {
 		const fields = Thrift[name];
-		if (isStruct(name)) {
+		if (isStruct(name) && Array.isArray(fields)) {
 			return (`
     export function ${name}(param?: PartialDeep<LINETypes.${name}> | undefined): NestedArray {
         return typeof param === "undefined" ? [] : [
             ${
-				(fields as any[])
+				fields
 					.map((e) => field(e))
 					.join(",\n        ")
 			}
@@ -133,7 +134,7 @@ export function main(
 	}
 
 	Deno.writeTextFileSync(
-		path || path_.fromFileUrl(import.meta.resolve(
+		path || fileURLToPath(import.meta.resolve(
 			"../../packages/linejs/base/thrift/readwrite/struct.ts",
 		)),
 		src,

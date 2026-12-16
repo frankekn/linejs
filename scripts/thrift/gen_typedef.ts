@@ -3,15 +3,29 @@
  * Warning: messy code
  */
 
-import * as path_ from "https://deno.land/std@0.79.0/path/mod.ts";
+import { fileURLToPath } from "node:url";
 import { Thrift as _Thrift } from "../../packages/types/thrift.ts";
 
+type ThriftField = {
+	fid: number;
+	name: string;
+	binary?: boolean;
+	type?: number;
+	struct?: string;
+	map?: string | number;
+	key?: string | number;
+	list?: string | number;
+	set?: string | number;
+};
+
+type ThriftDict = Record<string, ThriftField[] | Record<string, string>>;
+
 export function main(
-	Thrift: Record<string, any[] | Record<string, string>> = _Thrift,
+	Thrift: ThriftDict = _Thrift,
 	path?: string,
 ) {
 	const out: string[] = [];
-	const enums: Record<string, any> = {};
+	const enums: Record<string, Record<string, number>> = {};
 
 	const ttype: Record<number, string> = {
 		2: "boolean",
@@ -27,23 +41,12 @@ export function main(
 		15: "$E[]",
 	};
 
-	type tdata = {
-		fid: number;
-		name: string;
-		binary?: boolean;
-		type?: number;
-		struct?: string;
-		map?: string | number;
-		key?: string | number;
-		list?: string | number;
-		set?: string | number;
-	};
 	const toType = (tname: string | number) =>
 		typeof tname !== "undefined"
 			? (tname !== "_any"
 				? (tname !== "_anykey"
 					? (typeof tname === "string"
-						? (typeof (Thrift as any)[tname] !== "undefined" ? tname : "any")
+						? (typeof Thrift[tname] !== "undefined" ? tname : "any")
 						: ttype[tname])
 					: "keyof any")
 				: "any")
@@ -65,14 +68,12 @@ export function main(
 		}
 		return `export type ${name} = ${unions.join(" | ")};`;
 	}
-	function toInterface(input: tdata[], name: string) {
+	function toInterface(input: ThriftField[], name: string) {
 		const defs: string[] = [];
 		for (const e of input) {
 			if (typeof e.type !== "undefined") {
 				defs.push(
-					`${e.name}: ${
-						e.binary ? "(string|Buffer)" : toType(e.type)
-					};`,
+					`${e.name}: ${e.binary ? "(string|Buffer)" : toType(e.type)};`,
 				);
 			} else if (typeof e.struct !== "undefined") {
 				defs.push(`${e.name}: ${toType(e.struct)};`);
@@ -95,9 +96,7 @@ export function main(
 					`${e.name}: ${
 						ttype[14].replace(
 							"$E",
-							e.binary
-								? "(string|Buffer)"
-								: toType(e.list),
+							e.binary ? "(string|Buffer)" : toType(e.list),
 						)
 					};`,
 				);
@@ -122,7 +121,7 @@ export function main(
 	const tname = [];
 	for (const key in Thrift) {
 		if (Object.prototype.hasOwnProperty.call(Thrift, key)) {
-			const element = (Thrift as any)[key];
+			const element = Thrift[key];
 			if (!Array.isArray(element)) {
 				tname.push(`${key}: Record<${key}&string,${key}&number>;`);
 				types.push(toUnion(element, key));
@@ -150,7 +149,7 @@ export function main(
 	out.push(types.join("\n\n"));
 
 	Deno.writeTextFileSync(
-		path || path_.fromFileUrl(import.meta.resolve(
+		path || fileURLToPath(import.meta.resolve(
 			"../../packages/types/line_types.ts",
 		)),
 		out.join("\n"),

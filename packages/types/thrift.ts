@@ -3930,7 +3930,7 @@ export const Thrift: LooseType = {
 		{
 			"fid": 3,
 			"name": "subscriptionService",
-			"struct": "Ob1_S1",
+			"type": 8,
 		},
 	],
 	"AddThemeToSubscriptionSlotResponse": [
@@ -11819,7 +11819,7 @@ export const Thrift: LooseType = {
 		{
 			"fid": 1,
 			"name": "subscriptionService",
-			"struct": "Ob1_S1",
+			"type": 8,
 		},
 		{
 			"fid": 2,
@@ -24114,7 +24114,7 @@ export const Thrift: LooseType = {
 		{
 			"fid": 1,
 			"name": "subscriptionService",
-			"struct": "Ob1_S1",
+			"type": 8,
 		},
 		{
 			"fid": 2,

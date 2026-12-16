@@ -1,6 +1,6 @@
 import * as LINETypes from "@frankekn/linejs-types";
 import type { Buffer } from "node:buffer";
-import { type NestedArray } from "../mod.ts";
+import type { NestedArray } from "../mod.ts";
 function map<V>(
 	call: (value: V) => NestedArray | number,
 	value: Record<string, V> | undefined | null,
@@ -778,6 +778,7 @@ export function AddThemeToSubscriptionSlotRequest(
 	return typeof param === "undefined" ? [] : [
 		[11, 1, param.productId],
 		[11, 2, param.currentlyAppliedProductId],
+		[8, 3, param.subscriptionService],
 	];
 }
 export function Pb1_A4(
@@ -4918,7 +4919,7 @@ export function GetSubscriptionPlansRequest(
 	param?: PartialDeep<LINETypes.GetSubscriptionPlansRequest> | undefined,
 ): NestedArray {
 	return typeof param === "undefined" ? [] : [
-		,
+		[8, 1, param.subscriptionService],
 		[8, 2, Ob1_K1(param.storeCode)],
 	];
 }
@@ -5843,7 +5844,7 @@ export function StopBundleSubscriptionRequest(
 	param?: PartialDeep<LINETypes.StopBundleSubscriptionRequest> | undefined,
 ): NestedArray {
 	return typeof param === "undefined" ? [] : [
-		,
+		[8, 1, param.subscriptionService],
 		[8, 2, Ob1_K1(param.storeCode)],
 	];
 }

@@ -136,6 +136,95 @@ export function chunkDigests(encData: Buffer): Buffer {
 	return Buffer.concat(digests);
 }
 
+/** Clamps an X25519 private key in place (RFC 7748) and returns it. */
+export function clampX25519(key: Buffer): Buffer {
+	key[0] &= 248;
+	key[31] &= 127;
+	key[31] |= 64;
+	return key;
+}
+
+/** Whether an X25519 private key is already clamped. */
+export function isClampedX25519(key: Uint8Array): boolean {
+	return (key[0] & 7) === 0 && (key[31] & 192) === 64;
+}
+
+const P25519 = (1n << 255n) - 19n;
+
+function modP(n: bigint): bigint {
+	const r = n % P25519;
+	return r < 0n ? r + P25519 : r;
+}
+
+function powP(base: bigint, exp: bigint): bigint {
+	let result = 1n;
+	let b = modP(base);
+	while (exp > 0n) {
+		if (exp & 1n) result = (result * b) % P25519;
+		b = (b * b) % P25519;
+		exp >>= 1n;
+	}
+	return result;
+}
+
+function leToBigInt(bytes: Uint8Array): bigint {
+	let n = 0n;
+	for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]);
+	return n;
+}
+
+/**
+ * X25519 over all 256 bits of the scalar, without clamping: how the LINE apps
+ * compute ECDH (#301). Not constant time; it is only used for group keys that
+ * linejs created unclamped before #301.
+ */
+export function x25519Unclamped(
+	privateKey: Uint8Array,
+	publicKey: Uint8Array,
+): Uint8Array {
+	const k = leToBigInt(privateKey);
+	const u = leToBigInt(publicKey) & ((1n << 255n) - 1n);
+	const x1 = modP(u);
+	let x2 = 1n;
+	let z2 = 0n;
+	let x3 = x1;
+	let z3 = 1n;
+	let swap = 0n;
+	for (let t = 255n; t >= 0n; t--) {
+		const bit = (k >> t) & 1n;
+		swap ^= bit;
+		if (swap) {
+			[x2, x3] = [x3, x2];
+			[z2, z3] = [z3, z2];
+		}
+		swap = bit;
+		const a = modP(x2 + z2);
+		const aa = (a * a) % P25519;
+		const b = modP(x2 - z2);
+		const bb = (b * b) % P25519;
+		const e = modP(aa - bb);
+		const c = modP(x3 + z3);
+		const d = modP(x3 - z3);
+		const da = (d * a) % P25519;
+		const cb = (c * b) % P25519;
+		x3 = modP((da + cb) ** 2n);
+		z3 = modP(x1 * modP((da - cb) ** 2n));
+		x2 = (aa * bb) % P25519;
+		z2 = modP(e * (aa + 121665n * e));
+	}
+	if (swap) {
+		[x2, x3] = [x3, x2];
+		[z2, z3] = [z3, z2];
+	}
+	let x = (x2 * powP(z2, P25519 - 2n)) % P25519;
+	const out = new Uint8Array(32);
+	for (let i = 0; i < 32; i++) {
+		out[i] = Number(x & 0xffn);
+		x >>= 8n;
+	}
+	return out;
+}
+
 export class E2EE {
 	readonly client: BaseClient;
 	private loginKey?: { keyId: number | string; privKey: Buffer };
@@ -762,7 +851,10 @@ export class E2EE {
 			);
 		}
 		const selfKey = Buffer.from(selfKeyData.privKey, "base64");
-		const private_key = crypto.randomBytes(32);
+		// Clamp the key like every key the LINE apps create. They run X25519
+		// over all 256 bits of the scalar without clamping, so an unclamped key
+		// gives them different message keys than linejs (#301).
+		const private_key = clampX25519(crypto.randomBytes(32));
 		for (const mid in e2eePublicKeys) {
 			if (Object.prototype.hasOwnProperty.call(e2eePublicKeys, mid)) {
 				const key = e2eePublicKeys[mid];
@@ -810,6 +902,43 @@ export class E2EE {
 			Uint8Array.from(privateKey),
 			Uint8Array.from(publicKey),
 		);
+	}
+
+	/**
+	 * ECDH with a group private key, as the LINE apps compute it: over the raw
+	 * scalar, without clamping. For a clamped key (every key the LINE apps
+	 * create) this is plain X25519. Group keys created by linejs before #301
+	 * were not clamped, and this makes them readable by the LINE apps again.
+	 *
+	 * Only group keys take this path. A linejs account key is used with the
+	 * public key it registered, which was derived with clamping.
+	 */
+	public generateGroupSharedSecret(
+		groupPrivateKey: Buffer,
+		publicKey: Buffer,
+	): Uint8Array {
+		if (groupPrivateKey.length === 32 && !isClampedX25519(groupPrivateKey)) {
+			return x25519Unclamped(groupPrivateKey, publicKey);
+		}
+		return this.generateSharedSecret(groupPrivateKey, publicKey);
+	}
+
+	/**
+	 * Shared secrets to try when decrypting. Messages linejs itself sent under
+	 * an unclamped group key before #301 used clamped X25519, so that one is
+	 * tried second.
+	 */
+	#decryptionSecrets(
+		privateKey: Buffer,
+		publicKey: Buffer,
+		isGroupKey: boolean,
+	): Uint8Array[] {
+		if (!isGroupKey) return [this.generateSharedSecret(privateKey, publicKey)];
+		const secret = this.generateGroupSharedSecret(privateKey, publicKey);
+		if (privateKey.length === 32 && !isClampedX25519(privateKey)) {
+			return [secret, this.generateSharedSecret(privateKey, publicKey)];
+		}
+		return [secret];
 	}
 
 	public xor(buf: Buffer): Buffer {
@@ -1046,7 +1175,7 @@ export class E2EE {
 			const privK = Buffer.from(groupK.privKey, "base64");
 			const pubK = Buffer.from(selfKeyData.pubKey, "base64");
 			receiverKeyId = groupK.keyId;
-			keyData = this.generateSharedSecret(privK, pubK);
+			keyData = this.generateGroupSharedSecret(privK, pubK);
 		}
 		if (
 			contentType === LINETypes.enums.ContentType.LOCATION &&
@@ -1295,6 +1424,8 @@ export class E2EE {
 			}
 		}
 
+		const isGroupKey =
+			!(toType === LINETypes.enums.MIDType.USER || toType === "USER");
 		let decrypted;
 		if (specVersion === "2") {
 			decrypted = this.decryptE2EEMessageV2(
@@ -1305,9 +1436,10 @@ export class E2EE {
 				pubK,
 				parseInt(specVersion),
 				contentType as number,
+				isGroupKey,
 			);
 		} else {
-			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK);
+			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK, isGroupKey);
 		}
 		const text: string = typeof decrypted.text === "string"
 			? decrypted.text
@@ -1388,6 +1520,8 @@ export class E2EE {
 			}
 		}
 
+		const isGroupKey =
+			!(toType === LINETypes.enums.MIDType.USER || toType === "USER");
 		let decrypted;
 		if (specVersion === "2") {
 			decrypted = this.decryptE2EEMessageV2(
@@ -1398,9 +1532,10 @@ export class E2EE {
 				pubK,
 				parseInt(specVersion),
 				contentType as number,
+				isGroupKey,
 			);
 		} else {
-			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK);
+			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK, isGroupKey);
 		}
 
 		// Old behavior: `decrypted.location || undefined` — a location
@@ -1479,6 +1614,8 @@ export class E2EE {
 		}
 		signal?.throwIfAborted();
 
+		const isGroupKey =
+			!(toType === LINETypes.enums.MIDType.USER || toType === "USER");
 		let decrypted;
 		if (specVersion === "2") {
 			decrypted = this.decryptE2EEMessageV2(
@@ -1489,9 +1626,10 @@ export class E2EE {
 				pubK,
 				parseInt(specVersion),
 				contentType as number,
+				isGroupKey,
 			);
 		} else {
-			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK);
+			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK, isGroupKey);
 		}
 
 		return decrypted || {};
@@ -1501,6 +1639,8 @@ export class E2EE {
 		chunks: Buffer[],
 		privK: Buffer,
 		pubK: Buffer,
+		/** True when `privK` is a group shared key. */
+		isGroupKey = false,
 	): Record<string, unknown> {
 		this.e2eeLog("decryptE2EEMessageV1_arg", {
 			chunks,
@@ -1510,7 +1650,27 @@ export class E2EE {
 		const salt = chunks[0];
 		const message = chunks[1];
 		const _sign = chunks[2];
-		const aesKey = this.generateSharedSecret(privK, pubK);
+		const [aesKey, ...fallbacks] = this.#decryptionSecrets(
+			privK,
+			pubK,
+			isGroupKey,
+		);
+		if (fallbacks.length) {
+			try {
+				return this.#decryptV1WithSecret(salt, message, aesKey);
+			} catch (error) {
+				this.e2eeLog("decryptE2EEMessageV1UnclampedFailed", String(error));
+				return this.#decryptV1WithSecret(salt, message, fallbacks[0]);
+			}
+		}
+		return this.#decryptV1WithSecret(salt, message, aesKey);
+	}
+
+	#decryptV1WithSecret(
+		salt: Buffer,
+		message: Buffer,
+		aesKey: Uint8Array,
+	): Record<string, unknown> {
 		const aes_key = this.getSHA256Sum(Buffer.from(aesKey), salt, "Key");
 		const aes_iv = this.xor(
 			this.getSHA256Sum(Buffer.from(aesKey), salt, "IV"),
@@ -1563,16 +1723,14 @@ export class E2EE {
 		pubK: Buffer,
 		specVersion = 2,
 		contentType = 0,
+		/** True when `privK` is a group shared key. */
+		isGroupKey = false,
 	): Record<string, unknown> {
 		const salt = chunks[0];
 		const message = chunks[1];
-		const ciphertext = message.subarray(0, -16);
-		const tag = message.subarray(-16);
 		const sign = chunks[2];
 		const senderKeyId = byte2int(chunks[3]);
 		const receiverKeyId = byte2int(chunks[4]);
-		const aesKey = this.generateSharedSecret(privK, pubK);
-		const gcmKey = this.getSHA256Sum(Buffer.from(aesKey), salt, "Key");
 		const aad = this.generateAAD(
 			to,
 			_from,
@@ -1581,6 +1739,39 @@ export class E2EE {
 			specVersion,
 			contentType,
 		);
+
+		const [aesKey, ...fallbacks] = this.#decryptionSecrets(
+			privK,
+			pubK,
+			isGroupKey,
+		);
+		if (fallbacks.length) {
+			try {
+				return this.#decryptV2WithSecret(salt, message, sign, aad, aesKey);
+			} catch (error) {
+				this.e2eeLog("decryptE2EEMessageV2UnclampedFailed", String(error));
+				return this.#decryptV2WithSecret(
+					salt,
+					message,
+					sign,
+					aad,
+					fallbacks[0],
+				);
+			}
+		}
+		return this.#decryptV2WithSecret(salt, message, sign, aad, aesKey);
+	}
+
+	#decryptV2WithSecret(
+		salt: Buffer,
+		message: Buffer,
+		sign: Buffer,
+		aad: Buffer,
+		aesKey: Uint8Array,
+	): Record<string, unknown> {
+		const ciphertext = message.subarray(0, -16);
+		const tag = message.subarray(-16);
+		const gcmKey = this.getSHA256Sum(Buffer.from(aesKey), salt, "Key");
 
 		let decrypted;
 

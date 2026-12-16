@@ -302,3 +302,38 @@ Deno.test("initLegyPusher preserves authToken and retries on AccessTokenRefreshE
 	await new Polling(base).initLegyPusher();
 	assertEquals(conns, 2);
 });
+
+Deno.test("initLegyPusher honors nested data.e.code on tryRefreshToken failure", async () => {
+	for (
+		const [code, expectCleared] of [
+			["NOT_AUTHORIZED_DEVICE", true],
+			["EXCESSIVE_ACCESS", false],
+		] as const
+	) {
+		const base = new BaseClient({ device: "IOSIPAD" });
+		base.authToken = "at-at-signon";
+		let conns = 0;
+		base.push.initializeConn = () => {
+			conns++;
+			base.push.authToken = base.authToken ?? null;
+			return Promise.resolve({} as never);
+		};
+		base.push.InitAndRead = () => Promise.resolve();
+		base.push.releaseConn = () => {};
+		base.push.consumeTokenRefresh = () => true;
+		Object.defineProperty(base.push, "maintenanceRetryMs", {
+			get: () => 5,
+			configurable: true,
+		});
+		base.auth.tryRefreshToken = () =>
+			Promise.reject(
+				new InternalError("RequestError", "refresh rejected", {
+					e: { code },
+				}),
+			);
+
+		await new Polling(base).initLegyPusher();
+		assertEquals(conns, 1);
+		assertEquals(base.authToken, expectCleared ? undefined : "at-at-signon");
+	}
+});

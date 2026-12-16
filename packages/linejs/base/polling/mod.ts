@@ -199,7 +199,9 @@ export class Polling {
 							errObj?.data?.e?.errorCode;
 						const text = `${String(errObj?.name ?? "")} ${
 							String(errObj?.message ?? "")
-						} ${String(errObj?.data?.code ?? "")} ${String(errorCode ?? "")}`;
+						} ${String(errObj?.data?.code ?? "")} ${
+							String(errObj?.data?.e?.code ?? "")
+						} ${String(errorCode ?? "")}`;
 						if (/\b(ABUSE_BLOCK|BANNED|EXCESSIVE_ACCESS)\b/.test(text)) {
 							break;
 						}

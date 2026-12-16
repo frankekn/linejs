@@ -98,21 +98,96 @@ Deno.test("maintenance ends the failed Talk stream before a trailing ping", asyn
 	}
 });
 
-Deno.test("only Talk maintenance grows the retry delay, capped at a minute", async () => {
+Deno.test("non-restricted Talk sync refusals grow the retry delay, capped at a minute", async () => {
+	for (const code of [33, 20]) { // MAINTENANCE_ERROR, INTERNAL_ERROR
+		const base = new BaseClient({
+			device: "IOSIPAD",
+			fetch: () => new Response(new ReadableStream()),
+		});
+		for (const delay of [4000, 8000, 16000, 32000, 60000, 60000]) {
+			const conn = await base.push.initializeConn();
+			base.push.signOnRequests[1] = [8, "sync", null];
+			const data = base.thrift.writeThrift(
+				[[12, 1, [[8, 1, code]]]],
+				"sync",
+				TCompactProtocol,
+			);
+			await base.push._OnSignOnResponse(1, true, data);
+			assertEquals(base.push.maintenanceRetryMs, delay);
+			assertEquals(conn.reqStream?.abort.signal.aborted, true);
+			assertEquals(base.push.consumeTokenRefresh(), false);
+			base.push.releaseConn(conn);
+		}
+	}
+});
+
+Deno.test("MUST_REFRESH_V3_TOKEN schedules a single token refresh and grows backoff", async () => {
 	const base = new BaseClient({
 		device: "IOSIPAD",
 		fetch: () => new Response(new ReadableStream()),
 	});
-	for (const delay of [4000, 8000, 16000, 32000, 60000, 60000]) {
+	const conn = await base.push.initializeConn();
+	base.push.signOnRequests[1] = [8, "sync", null];
+	const data = base.thrift.writeThrift(
+		[[12, 1, [[8, 1, 119]]]],
+		"sync",
+		TCompactProtocol,
+	);
+	await base.push._OnSignOnResponse(1, true, data);
+	assertEquals(base.push.maintenanceRetryMs, 4000);
+	assertEquals(conn.reqStream?.abort.signal.aborted, true);
+	assertEquals(base.push.consumeTokenRefresh(), true);
+	assertEquals(base.push.consumeTokenRefresh(), false);
+	base.push.releaseConn(conn);
+});
+
+Deno.test("permanent auth sign-on refusals clear authToken without backoff", async () => {
+	for (const [code, expectEnd] of [[8, true], [1, false]] as const) {
+		const base = new BaseClient({
+			device: "IOSIPAD",
+			fetch: () => new Response(new ReadableStream()),
+		});
+		base.authToken = "token";
+		base.profile = { mid: "u1" } as never;
+		let ended = 0;
+		base.on("end", () => {
+			ended++;
+		});
 		const conn = await base.push.initializeConn();
 		base.push.signOnRequests[1] = [8, "sync", null];
 		const data = base.thrift.writeThrift(
-			[[12, 1, [[8, 1, 33]]]],
+			[[12, 1, [[8, 1, code]]]],
 			"sync",
 			TCompactProtocol,
 		);
 		await base.push._OnSignOnResponse(1, true, data);
-		assertEquals(base.push.maintenanceRetryMs, delay);
+		assertEquals(base.push.maintenanceRetryMs, 0);
+		assertEquals(base.push.consumeTokenRefresh(), false);
+		assertEquals(base.authToken, undefined);
+		assertEquals(conn.reqStream?.abort.signal.aborted, true);
+		assertEquals(ended, expectEnd ? 1 : 0);
+		base.push.releaseConn(conn);
+	}
+});
+
+Deno.test("restricted Talk sign-on refusals keep zero retry delay and no refresh", async () => {
+	for (const code of [35, 107, 4]) { // ABUSE_BLOCK, BANNED, EXCESSIVE_ACCESS
+		const base = new BaseClient({
+			device: "IOSIPAD",
+			fetch: () => new Response(new ReadableStream()),
+		});
+		base.authToken = "token";
+		const conn = await base.push.initializeConn();
+		base.push.signOnRequests[1] = [8, "sync", null];
+		const data = base.thrift.writeThrift(
+			[[12, 1, [[8, 1, code]]]],
+			"sync",
+			TCompactProtocol,
+		);
+		await base.push._OnSignOnResponse(1, true, data);
+		assertEquals(base.push.maintenanceRetryMs, 0);
+		assertEquals(base.push.consumeTokenRefresh(), false);
+		assertEquals(base.authToken, "token");
 		base.push.releaseConn(conn);
 	}
 });

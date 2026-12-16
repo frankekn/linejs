@@ -9,6 +9,12 @@ import * as thrift from "thrift";
 import { abortable } from "../core/utils/abort.ts";
 
 export type ObjType = "image" | "gif" | "video" | "audio" | "file";
+
+function toBodyBytes(buf: Buffer): Uint8Array<ArrayBuffer> {
+	return buf.buffer instanceof ArrayBuffer
+		? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+		: new Uint8Array(buf);
+}
 export interface ObsMetadata {
 	status: string;
 	name: string;
@@ -310,12 +316,12 @@ export class LineObs {
 		return { objId, objHash, headers: response.headers };
 	}
 
-	async downloadObjectForService(options: {
+	async #fetchObjectForService(options: {
 		obsPath: string;
 		oid: string;
 		addHeaders?: Record<string, string>;
 		signal?: AbortSignal;
-	}): Promise<Blob> {
+	}): Promise<Response> {
 		let { obsPath, oid, addHeaders, signal } = {
 			addHeaders: {},
 			...options,
@@ -334,7 +340,16 @@ export class LineObs {
 			this.prefix + obsPathFinal,
 			{ method: "GET", headers, signal },
 		);
-		return this.#ensureOk(response, "Object download failed").blob();
+		return this.#ensureOk(response, "Object download failed");
+	}
+
+	async downloadObjectForService(options: {
+		obsPath: string;
+		oid: string;
+		addHeaders?: Record<string, string>;
+		signal?: AbortSignal;
+	}): Promise<Blob> {
+		return (await this.#fetchObjectForService(options)).blob();
 	}
 
 	public async uploadMediaByE2EE(options: {
@@ -389,13 +404,20 @@ export class LineObs {
 		if (!(to[0] === "u" || to[0] === "c")) {
 			throw new InternalError("ObsError", "Invalid mid");
 		}
-		const { keyMaterial, encryptedData } = await this.client.e2ee
-			.encryptByKeyMaterial(
-				Buffer.from(await data.arrayBuffer()),
+		let keyMaterial!: string;
+		let edata: Blob | null = null;
+		let edataSize = 0;
+		{
+			let plainBuf: ArrayBuffer | null = await data.arrayBuffer();
+			const encrypted = await this.client.e2ee.encryptByKeyMaterial(
+				Buffer.from(plainBuf),
 			);
+			plainBuf = null;
+			keyMaterial = encrypted.keyMaterial;
+			edata = new Blob([toBodyBytes(encrypted.encryptedData)]);
+			edataSize = edata.size;
+		}
 		const tempId = "reqid-" + crypto.randomUUID();
-		// @ts-expect-error: will fix cuz typescript version change
-		const edata = new Blob([encryptedData]);
 		const { objId } = await this.uploadObjectForService({
 			data: edata,
 			oType: "file",
@@ -411,12 +433,14 @@ export class LineObs {
 		if (oType === "image" || oType === "gif" || oType === "video") {
 			let previewEdata: Blob;
 			if (preview) {
+				edata = null;
+				let previewBuf: ArrayBuffer | null = await preview.arrayBuffer();
 				const enc = await this.client.e2ee.encryptByKeyMaterial(
-					Buffer.from(await preview.arrayBuffer()),
+					Buffer.from(previewBuf),
 					Buffer.from(keyMaterial, "base64"),
 				);
-				// @ts-expect-error: Buffer is a valid BlobPart at runtime
-				previewEdata = new Blob([enc.encryptedData]);
+				previewBuf = null;
+				previewEdata = new Blob([toBodyBytes(enc.encryptedData)]);
 			} else {
 				previewEdata = edata;
 			}
@@ -472,14 +496,14 @@ export class LineObs {
 				...callerMetadata,
 				SID: obsNamespace,
 				OID: objId,
-				FILE_SIZE: edata.size.toString(),
+				FILE_SIZE: edataSize.toString(),
 				e2eeVersion: "2",
 				...(oType === "image" || oType === "gif" || oType === "video")
 					? {
 						MEDIA_CONTENT_INFO: JSON.stringify(
 							{
 								category: "original",
-								fileSize: edata.size,
+								fileSize: edataSize,
 								extension: ext,
 								animated: oType == "gif",
 							},
@@ -523,26 +547,44 @@ export class LineObs {
 				),
 			).toString("base64"),
 		})).toString("base64");
-		const data = await this.downloadObjectForService({
-			oid: contentMetadata.OID,
-			obsPath: "talk/" + contentMetadata.SID,
-			addHeaders: { "X-Talk-Meta": talkMeta },
-			signal,
-		});
+		let rawBytes: ArrayBuffer | null;
+		if (
+			this.downloadObjectForService ===
+				LineObs.prototype.downloadObjectForService
+		) {
+			const response = await this.#fetchObjectForService({
+				oid: contentMetadata.OID,
+				obsPath: "talk/" + contentMetadata.SID,
+				addHeaders: { "X-Talk-Meta": talkMeta },
+				signal,
+			});
+			signal?.throwIfAborted();
+			rawBytes = await abortable(() => response.arrayBuffer(), signal);
+		} else {
+			const data = await this.downloadObjectForService({
+				oid: contentMetadata.OID,
+				obsPath: "talk/" + contentMetadata.SID,
+				addHeaders: { "X-Talk-Meta": talkMeta },
+				signal,
+			});
+			signal?.throwIfAborted();
+			rawBytes = await abortable(() => data.arrayBuffer(), signal);
+		}
 		signal?.throwIfAborted();
-		const bytes = await abortable(() => data.arrayBuffer(), signal);
-		signal?.throwIfAborted();
+		const encrypted = Buffer.from(rawBytes);
+		rawBytes = null;
 		const decrypted = await abortable(
 			() =>
 				this.client.e2ee.decryptByKeyMaterial(
-					Buffer.from(bytes),
+					encrypted,
 					keyMaterial,
 				),
 			signal,
 		);
 		signal?.throwIfAborted();
-		// @ts-expect-error: will fix cuz typescript version change
-		const fileData = new File([decrypted], fileName);
-		return fileData;
+		return new File(
+			[toBodyBytes(decrypted)],
+			typeof fileName === "string" ? fileName : "",
+		);
 	}
 }

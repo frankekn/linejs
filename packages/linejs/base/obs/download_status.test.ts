@@ -279,3 +279,50 @@ Deno.test("downloadObjectForService — an empty 2xx body is still returned", as
 
 	assertEquals(blob.size, 0);
 });
+
+Deno.test("downloadMediaByE2EE — reads arrayBuffer directly without Response.blob()", async () => {
+	const payload = new Uint8Array([9, 8, 7, 6]);
+	const response = new Response(payload);
+	let blobCalls = 0;
+	response.blob = () => {
+		blobCalls++;
+		return Promise.reject(new Error("blob() should not be called"));
+	};
+	const decryptedSizes: number[] = [];
+	const client = {
+		authToken: "token",
+		request: {
+			systemType: "TEST\t0.0.0\tTEST\t0",
+			getHeader: () => ({}),
+		},
+		fetch: () => Promise.resolve(response),
+		e2ee: {
+			decryptE2EEDataMessage() {
+				return Promise.resolve({
+					keyMaterial: Buffer.alloc(32),
+					fileName: "clip.mp4",
+				});
+			},
+			decryptByKeyMaterial(rawData: Buffer) {
+				decryptedSizes.push(rawData.length);
+				return Buffer.from([1, 2, 3]);
+			},
+		},
+	};
+	const obs = new LineObs(client as never);
+	const file = await obs.downloadMediaByE2EE({
+		id: "1",
+		to: "u-recipient",
+		chunks: [new Uint8Array([1])],
+		contentMetadata: { OID: "OBJ-1", SID: "emv" },
+	} as never);
+
+	assertStrictEquals(file !== null, true);
+	assertEquals(file!.name, "clip.mp4");
+	assertEquals(
+		new Uint8Array(await file!.arrayBuffer()),
+		new Uint8Array([1, 2, 3]),
+	);
+	assertEquals(decryptedSizes, [4]);
+	assertEquals(blobCalls, 0);
+});

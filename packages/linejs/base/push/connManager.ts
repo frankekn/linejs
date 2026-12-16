@@ -25,6 +25,17 @@ import type { ParsedThrift } from "../thrift/mod.ts";
 import { Buffer } from "node:buffer";
 import type { LooseType } from "@evex/loose-types";
 
+const RESTRICTED_SIGN_ON_CODES = new Set([
+	"ABUSE_BLOCK",
+	"BANNED",
+	"EXCESSIVE_ACCESS",
+]);
+const PERMANENT_AUTH_SIGN_ON_CODES = new Set([
+	"NOT_AUTHORIZED_DEVICE",
+	"AUTHENTICATION_FAILED",
+	"V3_TOKEN_CLIENT_LOGGED_OUT",
+]);
+
 function gen_m(ss = [1, 3, 5, 6, 8, 9, 10]) {
 	let i = 0;
 	for (const s of ss) i |= 1 << (s - 1);
@@ -47,9 +58,15 @@ export class ConnManager {
 	#lastRequestId = 0;
 	connectionAttempts = 0;
 	#maintenanceRetryMs = 0;
+	#needsTokenRefresh = false;
 	/** Remains positive through reconnects and pings until Talk sync succeeds. */
 	get maintenanceRetryMs(): number {
 		return this.#maintenanceRetryMs;
+	}
+	consumeTokenRefresh(): boolean {
+		const pending = this.#needsTokenRefresh;
+		this.#needsTokenRefresh = false;
+		return pending;
 	}
 	onPingCallback: (id: number) => void;
 	onSignReqResp: Record<number, LooseType> = {};
@@ -389,17 +406,33 @@ export class ConnManager {
 
 					const res: sync_result = parsed.data;
 					if (res.e) {
-						// Maintenance leaves no successor sync. End this stream so
-						// the existing producer retries after its usual delay.
-						return this.#signOnFailed(
-							res.e.code,
-							res.e.code === "MAINTENANCE_ERROR" ? owner : undefined,
-						);
+						const code = String(res.e.code ?? "");
+						if (RESTRICTED_SIGN_ON_CODES.has(code)) {
+							return this.#signOnFailed(res.e.code);
+						}
+						if (PERMANENT_AUTH_SIGN_ON_CODES.has(code)) {
+							this.#signOnFailed(res.e.code);
+							void owner?.close();
+							delete this.client.authToken;
+							if (code === "NOT_AUTHORIZED_DEVICE") {
+								this.client.emit("end", this.client.profile!);
+							}
+							return false;
+						}
+						if (code === "MUST_REFRESH_V3_TOKEN") {
+							this.#needsTokenRefresh = true;
+						}
+						// Any non-restricted, non-permanent Talk refusal ends this stream
+						// and grows maintenanceRetryMs until a subsequent Talk sync succeeds.
+						return this.#signOnFailed(res.e.code, owner);
 					}
 					const response = res.success;
-					if (response && this.#maintenanceRetryMs) {
-						this.#maintenanceRetryMs = 0;
-						this.log("Talk sync resumed");
+					if (response) {
+						this.#needsTokenRefresh = false;
+						if (this.#maintenanceRetryMs) {
+							this.#maintenanceRetryMs = 0;
+							this.log("Talk sync resumed");
+						}
 					}
 					this.client.log("sync_result", { res });
 

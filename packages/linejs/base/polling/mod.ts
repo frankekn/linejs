@@ -178,6 +178,28 @@ export class Polling {
 					// InitAndRead owns cleanup once entered. The callback may fail first.
 					if (push.conns[0] === conn) push.releaseConn(conn);
 				}
+				if (push.consumeTokenRefresh() && this.client.authToken) {
+					try {
+						await this.client.auth.tryRefreshToken();
+					} catch (error) {
+						this.#reportFailure("LegyPusherError_refresh", error);
+						const errObj = error as {
+							name?: unknown;
+							message?: unknown;
+							data?: { code?: unknown };
+						} | null;
+						const text = `${String(errObj?.name ?? "")} ${
+							String(errObj?.message ?? "")
+						} ${String(errObj?.data?.code ?? "")}`;
+						if (
+							/\b(ABUSE_BLOCK|BANNED|EXCESSIVE_ACCESS|RefreshError|NOT_AUTHORIZED_DEVICE|AUTHENTICATION_FAILED|V3_TOKEN_CLIENT_LOGGED_OUT)\b/
+								.test(text)
+						) {
+							delete this.client.authToken;
+							break;
+						}
+					}
+				}
 				if (this.client.authToken) await sleep(push.maintenanceRetryMs || 4000);
 			}
 		} finally {

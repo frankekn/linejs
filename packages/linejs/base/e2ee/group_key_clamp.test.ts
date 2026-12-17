@@ -64,6 +64,7 @@ function fakeE2EE(
 ) {
 	const base = {
 		profile: { mid: "u-self" },
+		getToType: (mid: string) => mid.startsWith("c") ? 2 : 0,
 		storage: {
 			get: (k: string) => Promise.resolve(store.get(k) ?? null),
 			set: (k: string, v: string) => (store.set(k, v), Promise.resolve()),
@@ -136,6 +137,70 @@ Deno.test("decryptE2EEMessageV2 — an unclamped group key reads both convention
 	assertEquals(read(fromApp, true), "app");
 	assertEquals(read(fromLinejs, true), "linejs");
 	assertThrows(() => read(fromApp, false));
+});
+
+Deno.test("group text send uses LINE's convention and the text reader accepts both V1 conventions", async () => {
+	const e2ee = fakeE2EE();
+	const group = unclampedKey();
+	const self = clampX25519(crypto.randomBytes(32));
+	const pub = Buffer.from(sharedKey(self, BASE));
+	e2ee.getE2EESelfKeyData = () =>
+		Promise.resolve({
+			keyId: 3,
+			privKey: self.toString("base64"),
+			pubKey: pub.toString("base64"),
+		});
+	e2ee.getE2EELocalPublicKey = () =>
+		Promise.resolve({
+			keyId: 7,
+			privKey: group.toString("base64"),
+		});
+	const to = "c-group";
+	const from = "u-self";
+	const appSecret = Buffer.from(sharedKey(self, x25519Unclamped(group, BASE)));
+	const chunks = await e2ee.encryptE2EEMessage(to, "fixture");
+	const [salt, body, iv] = chunks;
+	const cipherKey = e2ee.getSHA256Sum(appSecret, salt, "Key");
+	const reader = crypto.createDecipheriv("aes-256-gcm", cipherKey, iv);
+	reader.setAuthTag(body.subarray(-16));
+	reader.setAAD(e2ee.generateAAD(to, from, 3, 7, 2, 0));
+	assertEquals(
+		JSON.parse(
+			Buffer.concat([reader.update(body.subarray(0, -16)), reader.final()])
+				.toString(),
+		),
+		{ text: "fixture" },
+	);
+	const envelope = {
+		to,
+		from,
+		toType: "GROUP",
+		contentType: 0,
+		chunks,
+		contentMetadata: { e2eeVersion: "2" },
+	};
+	assertEquals(
+		(await e2ee.decryptE2EETextMessage(envelope as never))[0],
+		"fixture",
+	);
+	for (const secret of [appSecret, Buffer.from(sharedKey(group, pub))]) {
+		const key = e2ee.getSHA256Sum(secret, salt, "Key");
+		const ivV1 = e2ee.xor(e2ee.getSHA256Sum(secret, salt, "IV"));
+		const cipher = crypto.createCipheriv("aes-256-cbc", key, ivV1);
+		const v1 = Buffer.concat([
+			cipher.update(JSON.stringify({ text: "legacy" })),
+			cipher.final(),
+		]);
+		const message = {
+			...envelope,
+			chunks: [salt, v1, ...chunks.slice(2)],
+			contentMetadata: { e2eeVersion: "1" },
+		};
+		assertEquals(
+			(await e2ee.decryptE2EETextMessage(message as never))[0],
+			"legacy",
+		);
+	}
 });
 
 Deno.test("tryRegisterE2EEGroupKey — registers a clamped group key", async () => {

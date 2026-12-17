@@ -194,21 +194,32 @@ export class Polling {
 								accessTokenRefreshException?: { errorCode?: unknown };
 							};
 						} | null;
-						const errorCode = errObj?.data?.errorCode ??
-							errObj?.data?.accessTokenRefreshException?.errorCode ??
-							errObj?.data?.e?.errorCode;
-						const text = `${String(errObj?.name ?? "")} ${
-							String(errObj?.message ?? "")
-						} ${String(errObj?.data?.code ?? "")} ${
-							String(errObj?.data?.e?.code ?? "")
-						} ${String(errorCode ?? "")}`;
+						const data = errObj?.data;
+						const message = String(errObj?.message ?? "");
+						// INVALID_REQUEST and 1000 also occur in unrelated services.
+						// The typed reader names the exception. The flat reader keeps
+						// the refresh endpoint in the RequestError prefix.
+						const refreshCode = data?.accessTokenRefreshException?.errorCode ??
+							(/^Request internal failed, refresh\(\/EXT\/auth\/tokenrefresh\/v1\)/
+									.test(message)
+								? data?.errorCode ?? data?.e?.errorCode
+								: undefined);
+						const text = [
+							errObj?.name,
+							message,
+							data?.code,
+							data?.e?.code,
+							data?.errorCode,
+							data?.e?.errorCode,
+							refreshCode,
+						].join(" ");
 						if (/\b(ABUSE_BLOCK|BANNED|EXCESSIVE_ACCESS)\b/.test(text)) {
 							break;
 						}
 						if (
-							/\b(RefreshError|NOT_AUTHORIZED_DEVICE|AUTHENTICATION_FAILED|V3_TOKEN_CLIENT_LOGGED_OUT|INVALID_REQUEST)\b/
+							/\b(RefreshError|NOT_AUTHORIZED_DEVICE|AUTHENTICATION_FAILED|V3_TOKEN_CLIENT_LOGGED_OUT)\b/
 								.test(text) ||
-							errorCode === 1000
+							refreshCode === "INVALID_REQUEST" || refreshCode === 1000
 						) {
 							if (!tokenAtSignOn || this.client.authToken === tokenAtSignOn) {
 								delete this.client.authToken;

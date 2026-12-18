@@ -293,6 +293,20 @@ Deno.test("strict groups never trust a plain record, register a key, or mask res
 	}
 });
 
+Deno.test("guard applies to encrypted rooms even with a stale plain record", async () => {
+	const room = makeLine();
+	room.e2ee.guardGroupSends = true;
+	await room.send("r-room");
+	await room.e2ee.rememberPeerE2EE("r-room", false);
+	const key = { keyId: 7, privKey: Buffer.alloc(32, 1).toString("base64") };
+	room.store.set("e2eeGroupKeys:r-room", JSON.stringify(key));
+	room.e2ee.getE2EELocalPublicKey = () => Promise.resolve(key);
+	const error = await assertRejects(() => room.send("r-room"), InternalError);
+	assertEquals(error.type, "GroupKeyUnsafe");
+	assert(sendNeverDispatched(error));
+	assertEquals(room.sends, [{ plaintext: true, encrypted: false }]);
+});
+
 Deno.test("strict group checks every send, including stickers, media and key rotation", async () => {
 	const line = makeLine({ sendReplies: ["E2EE_RETRY_PLAIN"] });
 	line.e2ee.guardGroupSends = true;

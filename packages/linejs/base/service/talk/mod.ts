@@ -157,8 +157,8 @@ export class TalkService implements BaseService {
 	async sendMessage(options: SendMessageOptions): Promise<LINETypes.Message> {
 		// A cached plain decision or a retry code cannot bypass strict group
 		// policy. Encrypted text checks its actual key in encryptE2EEMessage.
-		if (options.to.startsWith("c") && this.client.e2ee?.guardGroupSends) {
-			return await this.#sendMessageOnce(options, true);
+		if (await this.#requiresGroupKey(options.to)) {
+			return await this.#sendMessageOnce(options, true, true);
 		}
 		const automatic = options.e2ee === undefined && !options.chunks &&
 			Boolean(options.text || options.location);
@@ -215,9 +215,19 @@ export class TalkService implements BaseService {
 		}
 	}
 
+	async #requiresGroupKey(to: string): Promise<boolean> {
+		if (!this.client.e2ee?.guardGroupSends) return false;
+		try {
+			return await this.client.e2ee.requiresGroupKey(to);
+		} catch (error) {
+			throw markNeverDispatched(error);
+		}
+	}
+
 	async #sendMessageOnce(
 		options: SendMessageOptions,
 		encrypt: boolean,
+		guard = false,
 	): Promise<LINETypes.Message> {
 		const { to, relatedMessageId } = options;
 		const contentType = options.contentType ?? "NONE";
@@ -227,8 +237,7 @@ export class TalkService implements BaseService {
 		// Nothing has left this client until the request below is sent.
 		try {
 			if (
-				to.startsWith("c") && this.client.e2ee?.guardGroupSends &&
-				(chunks || !(text || location))
+				guard && (chunks || !(text || location))
 			) {
 				// Stickers carry metadata only. Uploaded media already has chunks.
 				const key = await this.client.e2ee.groupSendKey(to);
@@ -303,7 +312,7 @@ export class TalkService implements BaseService {
 	): Promise<CompactMessageResponse> {
 		if (
 			options.chunks || options.e2ee === true ||
-			(options.to.startsWith("c") && this.client.e2ee?.guardGroupSends)
+			await this.#requiresGroupKey(options.to)
 		) {
 			return this.sendCompactE2EEMessage(options);
 		}
@@ -331,7 +340,7 @@ export class TalkService implements BaseService {
 		to: string;
 		text: string;
 	}): Promise<CompactMessageResponse> {
-		if (options.to.startsWith("c") && this.client.e2ee?.guardGroupSends) {
+		if (await this.#requiresGroupKey(options.to)) {
 			throw markNeverDispatched(
 				new InternalError("GroupKeyUnsafe", "Plain group send disabled"),
 			);
@@ -352,7 +361,7 @@ export class TalkService implements BaseService {
 	}): Promise<CompactMessageResponse> {
 		let chunks = options.chunks;
 		if (
-			chunks && options.to.startsWith("c") && this.client.e2ee?.guardGroupSends
+			chunks && await this.#requiresGroupKey(options.to)
 		) {
 			const key = await this.client.e2ee.groupSendKey(options.to);
 			if (!matchesGroupKey(chunks, key.keyId)) {

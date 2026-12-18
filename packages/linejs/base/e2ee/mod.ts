@@ -271,6 +271,16 @@ export class E2EE {
 		if (last?.warning !== warning) this.onGroupKeyWarning(mid, warning);
 	}
 
+	/** Legacy rooms start plain only when there is no evidence of sealing. */
+	public async requiresGroupKey(mid: string): Promise<boolean> {
+		if (!this.guardGroupSends) return false;
+		if (mid.startsWith("c")) return true;
+		if (!mid.startsWith("r")) return false;
+		return this.groupStatus.has(mid) ||
+			Boolean(await this.client.storage.get(`e2eeGroupKeys:${mid}`)) ||
+			(await this.readPeerRecord(mid))?.supported === true;
+	}
+
 	/** Check the actual generation used by this send, never a history cache hint. */
 	public async groupSendKey(mid: string): Promise<GroupKey> {
 		let group: GroupKey;
@@ -278,7 +288,7 @@ export class E2EE {
 			group = await this.getE2EELocalPublicKey(mid) as GroupKey;
 		} catch (error) {
 			if (
-				this.guardGroupSends && mid.startsWith("c") &&
+				this.guardGroupSends && /^[cr]/.test(mid) &&
 				error instanceof InternalError && error.data?.code === "NOT_FOUND"
 			) {
 				this.observeGroup(mid, -1, Date.now(), false);
@@ -286,7 +296,7 @@ export class E2EE {
 			}
 			throw error;
 		}
-		if (this.guardGroupSends && mid.startsWith("c")) {
+		if (this.guardGroupSends && /^[cr]/.test(mid)) {
 			const raw = Buffer.from(group.privKey, "base64");
 			const unsafe = raw.length !== 32 || !isClampedX25519(raw);
 			this.observeGroup(mid, group.keyId, Date.now(), unsafe);
@@ -1818,7 +1828,7 @@ export class E2EE {
 			mode = 2;
 		}
 		// Count only authenticated reads. A failed tag is not evidence of a mode.
-		if (isGroupKey && createdTime !== undefined && to.startsWith("c")) {
+		if (isGroupKey && createdTime !== undefined && /^[cr]/.test(to)) {
 			this.observeGroup(
 				to,
 				receiverKeyId,

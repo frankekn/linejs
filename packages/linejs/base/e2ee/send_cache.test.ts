@@ -4,6 +4,7 @@ import nacl from "tweetnacl";
 import { InternalError, sendNeverDispatched } from "../core/utils/error.ts";
 import { TalkService } from "../service/talk/mod.ts";
 import { RequestClient } from "../request/mod.ts";
+import { MemoryStorage } from "../storage/memory.ts";
 import { E2EE } from "./mod.ts";
 
 /**
@@ -348,6 +349,23 @@ Deno.test("refresh cannot replay a plain room send after sealing starts", async 
 	assertEquals(sends, 1);
 	assertEquals(error.type, "GroupKeyUnsafe");
 	assert(sendNeverDispatched(error));
+});
+
+Deno.test("a retained generation enforces sealing even without the current alias", async () => {
+	const line = makeLine({ groupKey: "NOT_FOUND" });
+	line.e2ee.guardGroupSends = true;
+	line.base.storage = new MemoryStorage({
+		...Object.fromEntries(line.store),
+		"e2eeGroupKeys:r-room:7": JSON.stringify({ keyId: 7 }),
+	});
+	assert(!await line.e2ee.requiresGroupKey("r-ro"));
+	assert(
+		sendNeverDispatched(
+			await assertRejects(() => line.send("r-room"), InternalError),
+		),
+	);
+	assertEquals(line.sends, []);
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
 });
 
 Deno.test("a room key arriving during the final peer lookup forbids plain text", async () => {

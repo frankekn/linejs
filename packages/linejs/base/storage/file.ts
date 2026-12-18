@@ -84,6 +84,12 @@ export class FileStorage extends BaseStorage {
 		});
 	}
 
+	public override async hasKeyPrefix(prefix: string): Promise<boolean> {
+		return Object.keys(await this.getAll()).some((key) =>
+			key.startsWith(prefix)
+		);
+	}
+
 	public async getAll(): Promise<Record<Storage["Key"], Storage["Value"]>> {
 		const file = await new Promise<string>((resolve) => {
 			fs.readFile(this.path, "utf-8", (_e, data) => resolve(data));

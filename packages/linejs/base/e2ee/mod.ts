@@ -289,6 +289,8 @@ export class E2EE {
 		if (!mid.startsWith("r")) return false;
 		if (
 			(await this.readPeerRecord(mid))?.supported ||
+			// A cancelled unwrap can commit the generation but skip the alias.
+			await this.client.storage.hasKeyPrefix?.(`e2eeGroupKeys:${mid}:`) ||
 			await this.client.storage.get(`e2eeGroupKeys:${mid}`)
 		) {
 			this.sealedRooms.add(mid);

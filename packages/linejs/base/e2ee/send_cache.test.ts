@@ -269,6 +269,73 @@ Deno.test("send: a restriction passes through untouched", async () => {
 	assertEquals(line.record("u-peer")?.supported, true);
 });
 
+Deno.test("a missing group key never registers a replacement during reads or sends", async () => {
+	const line = makeLine({ groupKey: "NOT_FOUND" });
+	await assertRejects(() => line.e2ee.getE2EELocalPublicKey("c-group"));
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+});
+
+Deno.test("strict groups never trust a plain record, register a key, or mask restrictions", async () => {
+	for (const code of ["NOT_FOUND", "ABUSE_BLOCK"]) {
+		const line = makeLine({ groupKey: code });
+		line.e2ee.guardGroupSends = true;
+		await line.e2ee.rememberPeerE2EE("c-group", false);
+		const error = await assertRejects(
+			() => line.send("c-group"),
+			InternalError,
+		);
+		assert(sendNeverDispatched(error));
+		assertEquals(
+			error.type,
+			code === "NOT_FOUND" ? "GroupKeyUnsafe" : "RequestError",
+		);
+		assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+	}
+});
+
+Deno.test("strict group checks every send, including stickers, media and key rotation", async () => {
+	const line = makeLine({ sendReplies: ["E2EE_RETRY_PLAIN"] });
+	line.e2ee.guardGroupSends = true;
+	const to = "c-group", raw = Buffer.alloc(32, 1);
+	let keyId = 4;
+	line.e2ee.getE2EELocalPublicKey = () =>
+		Promise.resolve({ keyId, privKey: raw.toString("base64") });
+	for (
+		const attempt of [
+			() => line.send(to),
+			() => line.talk.sendMessage({ to, contentType: "STICKER" }),
+			() => line.talk.sendCompactPlainMessage({ to, text: SECRET }),
+		]
+	) {
+		const error = await assertRejects(attempt, InternalError);
+		assert(sendNeverDispatched(error));
+		assertEquals(error.type, "GroupKeyUnsafe");
+	}
+	await assertRejects(
+		() => line.e2ee.encryptE2EEMessage(to, { fileName: "file" }),
+		InternalError,
+	);
+	assertEquals(line.sends, []);
+	raw[0] = 8;
+	raw[31] = 64;
+	keyId++;
+	const chunks = await line.e2ee.encryptE2EEMessage(to, { fileName: "file" });
+	keyId++;
+	assert(
+		sendNeverDispatched(
+			await assertRejects(
+				() => line.talk.sendMessage({ to, chunks }),
+				InternalError,
+			),
+		),
+	);
+	const refused = await assertRejects(() => line.send(to), InternalError);
+	assertEquals(refused.data.code, "E2EE_RETRY_PLAIN");
+	assertEquals(line.sends, [{ plaintext: false, encrypted: true }]);
+	await line.send(to);
+	assertEquals(line.sends[1], { plaintext: false, encrypted: true });
+});
+
 Deno.test("send: an unknown group is asked for its key before the first send", async () => {
 	const line = makeLine({ groupKey: "found" });
 	assertEquals(await line.e2ee.peerSendMode("c-group"), "encrypt");

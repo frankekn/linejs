@@ -227,6 +227,76 @@ export function x25519Unclamped(
 
 export class E2EE {
 	readonly client: BaseClient;
+	/** Require a usable current key before sending to a group. */
+	public guardGroupSends = false;
+	/** A notification carries no key material or message text. */
+	public onGroupKeyWarning?: (
+		chat: string,
+		warning: "legacy" | "mixed" | "missing" | undefined,
+	) => void;
+	// Track only the latest generation seen per chat, within this client.
+	private groupStatus = new Map<
+		string,
+		{
+			id: number;
+			at: number;
+			modes: number;
+			warning?: "legacy" | "mixed" | "missing";
+		}
+	>();
+
+	private observeGroup(
+		mid: string,
+		id: number,
+		at: number,
+		legacy: boolean,
+		mode = 0,
+	): void {
+		if (!this.onGroupKeyWarning || !Number.isFinite(at)) return;
+		const last = this.groupStatus.get(mid);
+		if (last && last.id !== id && at <= last.at) return;
+		const same = last?.id === id;
+		const modes = (same ? last.modes : 0) | mode;
+		const warning = id < 0
+			? "missing"
+			: legacy
+			? (modes === 3 ? "mixed" : "legacy")
+			: undefined;
+		this.groupStatus.set(mid, {
+			id,
+			at: same ? Math.max(last.at, at) : at,
+			modes,
+			warning,
+		});
+		if (last?.warning !== warning) this.onGroupKeyWarning(mid, warning);
+	}
+
+	/** Check the actual generation used by this send, never a history cache hint. */
+	public async groupSendKey(mid: string): Promise<GroupKey> {
+		let group: GroupKey;
+		try {
+			group = await this.getE2EELocalPublicKey(mid) as GroupKey;
+		} catch (error) {
+			if (
+				this.guardGroupSends && mid.startsWith("c") &&
+				error instanceof InternalError && error.data?.code === "NOT_FOUND"
+			) {
+				this.observeGroup(mid, -1, Date.now(), false);
+				throw new InternalError("GroupKeyUnsafe", "Group key unavailable");
+			}
+			throw error;
+		}
+		if (this.guardGroupSends && mid.startsWith("c")) {
+			const raw = Buffer.from(group.privKey, "base64");
+			const unsafe = raw.length !== 32 || !isClampedX25519(raw);
+			this.observeGroup(mid, group.keyId, Date.now(), unsafe);
+			if (unsafe) {
+				throw new InternalError("GroupKeyUnsafe", "Incompatible group key");
+			}
+		}
+		return group;
+	}
+
 	private loginKey?: { keyId: number | string; privKey: Buffer };
 	constructor(client: BaseClient) {
 		this.client = client;
@@ -653,25 +723,11 @@ export class E2EE {
 				}
 			}
 			if (!e2eeGroupSharedKey) {
-				try {
-					e2eeGroupSharedKey = await this.client.talk
-						.getLastE2EEGroupSharedKey({
-							keyVersion: 2,
-							chatMid: mid,
-						}, signal);
-				} catch (error) {
-					if (
-						error instanceof InternalError &&
-						error.data.code == "NOT_FOUND"
-					) {
-						e2eeGroupSharedKey = await this.tryRegisterE2EEGroupKey(
-							mid,
-							signal,
-						);
-					} else {
-						throw error;
-					}
-				}
+				// A lookup, including a history read, must never change the group's key.
+				e2eeGroupSharedKey = await this.client.talk.getLastE2EEGroupSharedKey({
+					keyVersion: 2,
+					chatMid: mid,
+				}, signal);
 			}
 			signal?.throwIfAborted();
 			return await this.unwrapE2EEGroupSharedKey(
@@ -1170,8 +1226,7 @@ export class E2EE {
 			receiverKeyId = receiver.keyId;
 			keyData = this.generateSharedSecret(privateKey, receiver.key);
 		} else {
-			const groupK =
-				(await this.getE2EELocalPublicKey(to, undefined)) as GroupKey;
+			const groupK = await this.groupSendKey(to);
 			const privK = Buffer.from(groupK.privKey, "base64");
 			const pubK = Buffer.from(selfKeyData.pubKey, "base64");
 			receiverKeyId = groupK.keyId;
@@ -1437,6 +1492,7 @@ export class E2EE {
 				parseInt(specVersion),
 				contentType as number,
 				isGroupKey,
+				Number(messageObj.createdTime),
 			);
 		} else {
 			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK, isGroupKey);
@@ -1725,6 +1781,7 @@ export class E2EE {
 		contentType = 0,
 		/** True when `privK` is a group shared key. */
 		isGroupKey = false,
+		createdTime?: number,
 	): Record<string, unknown> {
 		const salt = chunks[0];
 		const message = chunks[1];
@@ -1745,21 +1802,32 @@ export class E2EE {
 			pubK,
 			isGroupKey,
 		);
-		if (fallbacks.length) {
-			try {
-				return this.#decryptV2WithSecret(salt, message, sign, aad, aesKey);
-			} catch (error) {
-				this.e2eeLog("decryptE2EEMessageV2UnclampedFailed", String(error));
-				return this.#decryptV2WithSecret(
-					salt,
-					message,
-					sign,
-					aad,
-					fallbacks[0],
-				);
-			}
+		let result: Record<string, unknown>;
+		let mode = 1;
+		try {
+			result = this.#decryptV2WithSecret(salt, message, sign, aad, aesKey);
+		} catch (error) {
+			if (!fallbacks.length) throw error;
+			result = this.#decryptV2WithSecret(
+				salt,
+				message,
+				sign,
+				aad,
+				fallbacks[0],
+			);
+			mode = 2;
 		}
-		return this.#decryptV2WithSecret(salt, message, sign, aad, aesKey);
+		// Count only authenticated reads. A failed tag is not evidence of a mode.
+		if (isGroupKey && createdTime !== undefined && to.startsWith("c")) {
+			this.observeGroup(
+				to,
+				receiverKeyId,
+				createdTime,
+				fallbacks.length > 0,
+				mode,
+			);
+		}
+		return result;
 	}
 
 	#decryptV2WithSecret(

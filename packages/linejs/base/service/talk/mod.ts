@@ -37,6 +37,15 @@ export interface SendMessageOptions {
 	e2ee?: boolean;
 }
 
+function matchesGroupKey(
+	chunks: readonly (string | Uint8Array)[],
+	id: number,
+): boolean {
+	const bytes = chunks[4];
+	return bytes instanceof Uint8Array && bytes.length === 4 &&
+		new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) === id;
+}
+
 /** LINE asks for a plain send: Letter Sealing is off for this chat. */
 const E2EE_PLAIN_CODES = new Set([
 	"E2EE_RETRY_PLAIN",
@@ -146,6 +155,11 @@ export class TalkService implements BaseService {
 	 * @throws Will throw an error if the message sending fails.
 	 */
 	async sendMessage(options: SendMessageOptions): Promise<LINETypes.Message> {
+		// A cached plain decision or a retry code cannot bypass strict group
+		// policy. Encrypted text checks its actual key in encryptE2EEMessage.
+		if (options.to.startsWith("c") && this.client.e2ee?.guardGroupSends) {
+			return await this.#sendMessageOnce(options, true);
+		}
 		const automatic = options.e2ee === undefined && !options.chunks &&
 			Boolean(options.text || options.location);
 		if (!automatic) {
@@ -212,6 +226,18 @@ export class TalkService implements BaseService {
 		let message: NestedArray;
 		// Nothing has left this client until the request below is sent.
 		try {
+			if (
+				to.startsWith("c") && this.client.e2ee?.guardGroupSends &&
+				(chunks || !(text || location))
+			) {
+				// Stickers carry metadata only. Uploaded media already has chunks.
+				const key = await this.client.e2ee.groupSendKey(to);
+				if (
+					chunks && (text || location || !matchesGroupKey(chunks, key.keyId))
+				) {
+					throw new InternalError("GroupKeyUnsafe", "Group key changed");
+				}
+			}
 			if (encrypt && !chunks && (text || location)) {
 				chunks = await this.client.e2ee.encryptE2EEMessage(
 					to,
@@ -275,7 +301,10 @@ export class TalkService implements BaseService {
 	async sendCompactMessage(
 		options: SendCompactMessageOptions,
 	): Promise<CompactMessageResponse> {
-		if (options.chunks || options.e2ee === true) {
+		if (
+			options.chunks || options.e2ee === true ||
+			(options.to.startsWith("c") && this.client.e2ee?.guardGroupSends)
+		) {
 			return this.sendCompactE2EEMessage(options);
 		}
 		if (options.text === undefined) {
@@ -302,6 +331,11 @@ export class TalkService implements BaseService {
 		to: string;
 		text: string;
 	}): Promise<CompactMessageResponse> {
+		if (options.to.startsWith("c") && this.client.e2ee?.guardGroupSends) {
+			throw markNeverDispatched(
+				new InternalError("GroupKeyUnsafe", "Plain group send disabled"),
+			);
+		}
 		const seqId = await this.client.getReqseq();
 		const body = packCompactPlainMessage(seqId, options.to, options.text);
 		return await this.#requestCompactMessage(
@@ -317,6 +351,16 @@ export class TalkService implements BaseService {
 		chunks?: readonly Uint8Array[];
 	}): Promise<CompactMessageResponse> {
 		let chunks = options.chunks;
+		if (
+			chunks && options.to.startsWith("c") && this.client.e2ee?.guardGroupSends
+		) {
+			const key = await this.client.e2ee.groupSendKey(options.to);
+			if (!matchesGroupKey(chunks, key.keyId)) {
+				throw markNeverDispatched(
+					new InternalError("GroupKeyUnsafe", "Group key changed"),
+				);
+			}
+		}
 		if (!chunks) {
 			if (options.text === undefined) {
 				throw new TypeError("sendCompactE2EEMessage requires text or chunks");

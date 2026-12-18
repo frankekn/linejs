@@ -293,6 +293,17 @@ Deno.test("strict groups never trust a plain record, register a key, or mask res
 	}
 });
 
+Deno.test("room gaining a key while reserving the sequence cannot dispatch plain", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	line.base.getReqseq = () => {
+		line.store.set("e2eeGroupKeys:r-room", JSON.stringify({ keyId: 7 }));
+		return Promise.resolve(1);
+	};
+	assert(sendNeverDispatched(await assertRejects(() => line.send("r-room"))));
+	assertEquals(line.sends, []);
+});
+
 Deno.test("guard applies to encrypted rooms even with a stale plain record", async () => {
 	const room = makeLine();
 	room.e2ee.guardGroupSends = true;

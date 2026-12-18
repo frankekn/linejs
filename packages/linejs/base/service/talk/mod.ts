@@ -264,8 +264,17 @@ export class TalkService implements BaseService {
 				location = undefined;
 			}
 
+			const seq = await this.client.getReqseq();
+			// A previously plain room may have received its first sealed message
+			// while the sequence was being reserved. Never retry on this edge.
+			if (
+				!guard && !chunks && to.startsWith("r") &&
+				await this.#requiresGroupKey(to)
+			) {
+				throw new InternalError("GroupKeyUnsafe", "Room encryption changed");
+			}
 			message = LINEStruct.sendMessage_args({
-				seq: await this.client.getReqseq(),
+				seq,
 				message: {
 					reactions: undefined,
 					to,
@@ -340,12 +349,12 @@ export class TalkService implements BaseService {
 		to: string;
 		text: string;
 	}): Promise<CompactMessageResponse> {
+		const seqId = await this.client.getReqseq();
 		if (await this.#requiresGroupKey(options.to)) {
 			throw markNeverDispatched(
 				new InternalError("GroupKeyUnsafe", "Plain group send disabled"),
 			);
 		}
-		const seqId = await this.client.getReqseq();
 		const body = packCompactPlainMessage(seqId, options.to, options.text);
 		return await this.#requestCompactMessage(
 			COMPACT_PLAIN_MESSAGE_ENDPOINT,

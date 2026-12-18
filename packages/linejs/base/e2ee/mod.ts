@@ -1430,7 +1430,15 @@ export class E2EE {
 		return Buffer.concat([encrypted, tag]);
 	}
 
+	// Even a failed or delayed self-key lookup must not leave a room plain.
+	private noteEnvelope(message: Message): void {
+		if (message.to?.startsWith("r") && message.chunks?.length) {
+			this.sealedRooms.add(message.to);
+		}
+	}
+
 	public async decryptE2EEMessage(messageObj: Message): Promise<Message> {
+		this.noteEnvelope(messageObj);
 		if (
 			(messageObj.contentType === "NONE" ||
 				messageObj.contentType === LINETypes.enums.ContentType.NONE) &&
@@ -1463,6 +1471,7 @@ export class E2EE {
 		messageObj: Message,
 		isSelf = false,
 	): Promise<[string, Record<string, string>]> {
+		this.noteEnvelope(messageObj);
 		const _from = messageObj.from;
 		const to = messageObj.to;
 		if (_from === this.client.profile?.mid) {
@@ -1552,6 +1561,7 @@ export class E2EE {
 		messageObj: Message,
 		isSelf = false,
 	): Promise<Location | undefined> {
+		this.noteEnvelope(messageObj);
 		const _from = messageObj.from;
 		if (_from === this.client.profile?.mid) {
 			isSelf = true;
@@ -1637,6 +1647,7 @@ export class E2EE {
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>> {
 		signal?.throwIfAborted();
+		this.noteEnvelope(messageObj);
 		const _from = messageObj.from;
 		const to = messageObj.to;
 		if (_from === this.client.profile?.mid) {

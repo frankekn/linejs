@@ -224,6 +224,17 @@ export class TalkService implements BaseService {
 		}
 	}
 
+	#plainRoomGuard(to: string): (() => void) | undefined {
+		if (!to.startsWith("r") || !this.client.e2ee?.guardGroupSends) return;
+		return () => {
+			if (this.client.e2ee.sealingKnown(to)) {
+				throw markNeverDispatched(
+					new InternalError("GroupKeyUnsafe", "Room encryption changed"),
+				);
+			}
+		};
+	}
+
 	async #sendMessageOnce(
 		options: SendMessageOptions,
 		encrypt: boolean,
@@ -307,6 +318,10 @@ export class TalkService implements BaseService {
 				this.protocolType,
 				true,
 				this.requestPath,
+				undefined,
+				undefined,
+				undefined,
+				!guard && !chunks ? this.#plainRoomGuard(to) : undefined,
 			);
 		} catch (error) {
 			// request() throws ClientClosed only before it sends anything.
@@ -365,6 +380,8 @@ export class TalkService implements BaseService {
 			COMPACT_PLAIN_MESSAGE_ENDPOINT,
 			seqId,
 			body,
+			false,
+			this.#plainRoomGuard(options.to),
 		);
 	}
 
@@ -407,6 +424,7 @@ export class TalkService implements BaseService {
 		seqId: number,
 		body: Uint8Array,
 		isRetry = false,
+		beforeDispatch?: () => void,
 	): Promise<CompactMessageResponse> {
 		if (this.client?.disabled) {
 			throw new InternalError(
@@ -425,6 +443,7 @@ export class TalkService implements BaseService {
 			body,
 		});
 		const requestBody = Uint8Array.from(body).buffer as ArrayBuffer;
+		beforeDispatch?.();
 		const response = await this.client.fetch(
 			`https://${this.client.request.endpoint}${path}`,
 			{
@@ -461,7 +480,13 @@ export class TalkService implements BaseService {
 				await this.client.storage.get("refreshToken")
 			) {
 				await this.client.auth.tryRefreshToken(undefined, requestAuthToken);
-				return await this.#requestCompactMessage(path, seqId, body, true);
+				return await this.#requestCompactMessage(
+					path,
+					seqId,
+					body,
+					true,
+					beforeDispatch,
+				);
 			}
 			throw error;
 		}

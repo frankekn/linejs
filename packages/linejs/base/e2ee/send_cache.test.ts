@@ -3,6 +3,7 @@ import { Buffer } from "node:buffer";
 import nacl from "tweetnacl";
 import { InternalError, sendNeverDispatched } from "../core/utils/error.ts";
 import { TalkService } from "../service/talk/mod.ts";
+import { RequestClient } from "../request/mod.ts";
 import { E2EE } from "./mod.ts";
 
 /**
@@ -291,6 +292,62 @@ Deno.test("strict groups never trust a plain record, register a key, or mask res
 		);
 		assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
 	}
+});
+
+Deno.test("a sealed room envelope blocks plain sends even before the self-key lookup completes", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	const wait = Promise.withResolvers<never>();
+	line.e2ee.getE2EESelfKeyData = () => wait.promise;
+	const incoming = line.e2ee.decryptE2EEMessage(
+		{
+			from: "u-peer",
+			to: "r-room",
+			toType: "ROOM",
+			contentType: "NONE",
+			contentMetadata: { e2eeVersion: "2" },
+			chunks: Array.from({ length: 5 }, () => Buffer.alloc(4, 1)),
+		} as never,
+	);
+	const during = await line.e2ee.requiresGroupKey("r-room");
+	wait.reject(new Error("synthetic key unavailable"));
+	await assertRejects(() => incoming);
+	assert(during && await line.e2ee.requiresGroupKey("r-room"));
+});
+
+Deno.test("refresh cannot replay a plain room send after sealing starts", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	line.store.set("refreshToken", "synthetic");
+	let sends = 0;
+	Object.assign(line.base, {
+		deviceDetails: {
+			device: "TEST",
+			appVersion: "1",
+			systemName: "TEST",
+			systemVersion: "1",
+		},
+		config: { timeout: 10000 },
+		legy: { encrypted: false },
+		log() {},
+		thrift: {
+			writeThrift: () => new Uint8Array([1]),
+			readThrift: () => ({ data: { 1: { code: "MUST_REFRESH_V3_TOKEN" } } }),
+			rename_data: (res: { data: Record<string, unknown> }) => {
+				res.data.e = res.data[1];
+			},
+		},
+		fetch: () => {
+			sends++;
+			return Promise.resolve(new Response(new Uint8Array([1])));
+		},
+		auth: { tryRefreshToken: () => line.e2ee.rememberPeerE2EE("r-room", true) },
+	});
+	line.base.request = new RequestClient(line.base as never);
+	const error = await assertRejects(() => line.send("r-room"), InternalError);
+	assertEquals(sends, 1);
+	assertEquals(error.type, "GroupKeyUnsafe");
+	assert(sendNeverDispatched(error));
 });
 
 Deno.test("a room key arriving during the final peer lookup forbids plain text", async () => {

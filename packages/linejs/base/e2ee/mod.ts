@@ -271,14 +271,29 @@ export class E2EE {
 		if (last?.warning !== warning) this.onGroupKeyWarning(mid, warning);
 	}
 
+	// A room can start plain. Once this client learns otherwise, neither a
+	// stale storage read nor forgetting a peer record can make it plain again.
+	private readonly sealedRooms = new Set<string>();
+
+	/** Synchronous final check after the last await before dispatch. */
+	public sealingKnown(mid: string): boolean {
+		return this.guardGroupSends && (mid.startsWith("c") ||
+			(mid.startsWith("r") &&
+				(this.sealedRooms.has(mid) || this.groupStatus.has(mid))));
+	}
+
 	/** Legacy rooms start plain only when there is no evidence of sealing. */
 	public async requiresGroupKey(mid: string): Promise<boolean> {
 		if (!this.guardGroupSends) return false;
-		if (mid.startsWith("c")) return true;
+		if (this.sealingKnown(mid)) return true;
 		if (!mid.startsWith("r")) return false;
-		return this.groupStatus.has(mid) ||
-			Boolean(await this.client.storage.get(`e2eeGroupKeys:${mid}`)) ||
-			(await this.readPeerRecord(mid))?.supported === true;
+		if (
+			(await this.readPeerRecord(mid))?.supported ||
+			await this.client.storage.get(`e2eeGroupKeys:${mid}`)
+		) {
+			this.sealedRooms.add(mid);
+		}
+		return this.sealingKnown(mid);
 	}
 
 	/** Check the actual generation used by this send, never a history cache hint. */
@@ -480,6 +495,7 @@ export class E2EE {
 		mid: string,
 		supported: boolean,
 	): Promise<void> {
+		if (supported && mid.startsWith("r")) this.sealedRooms.add(mid);
 		await this.writePeerRecord(mid, { supported });
 	}
 
@@ -693,6 +709,10 @@ export class E2EE {
 				this.e2eeLog("getE2EELocalPublicKeyInvalidGroupKeyId", mid);
 				requestedKeyId = undefined;
 			}
+			// The envelope already establishes sealing, even on a cache hit.
+			if (requestedKeyId !== undefined && mid.startsWith("r")) {
+				this.sealedRooms.add(mid);
+			}
 			const cached = await this.getCachedE2EEGroupKey(
 				mid,
 				requestedKeyId,
@@ -740,6 +760,8 @@ export class E2EE {
 				}, signal);
 			}
 			signal?.throwIfAborted();
+			// Publish before unwrap or persistence can yield to a plain send.
+			if (e2eeGroupSharedKey && mid.startsWith("r")) this.sealedRooms.add(mid);
 			return await this.unwrapE2EEGroupSharedKey(
 				mid,
 				e2eeGroupSharedKey,

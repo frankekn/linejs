@@ -293,6 +293,52 @@ Deno.test("strict groups never trust a plain record, register a key, or mask res
 	}
 });
 
+Deno.test("a room key arriving during the final peer lookup forbids plain text", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	let reserved = false;
+	line.base.getReqseq = () => {
+		reserved = true;
+		return Promise.resolve(1);
+	};
+	const storage = line.base.storage as {
+		get(k: string): Promise<string | null>;
+	};
+	const get = storage.get;
+	storage.get = (key) => {
+		if (reserved && key === "e2eePeer:r-room") {
+			line.store.set("e2eeGroupKeys:r-room", JSON.stringify({ keyId: 7 }));
+		}
+		return get(key);
+	};
+	assert(sendNeverDispatched(await assertRejects(() => line.send("r-room"))));
+	assertEquals(line.sends, []);
+});
+
+Deno.test("a stale final key read cannot override a concurrent sealing decision", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	let reserved = false;
+	line.base.getReqseq = () => {
+		reserved = true;
+		return Promise.resolve(1);
+	};
+	const storage = line.base.storage as {
+		get(k: string): Promise<string | null>;
+	};
+	const get = storage.get;
+	storage.get = async (key) => {
+		const value = await get(key);
+		if (reserved && key === "e2eeGroupKeys:r-room") {
+			await line.e2ee.rememberPeerE2EE("r-room", true);
+			await line.e2ee.forgetPeerE2EE("r-room");
+		}
+		return value;
+	};
+	assert(sendNeverDispatched(await assertRejects(() => line.send("r-room"))));
+	assertEquals(line.sends, []);
+});
+
 Deno.test("room gaining a key while reserving the sequence cannot dispatch plain", async () => {
 	const line = makeLine();
 	line.e2ee.guardGroupSends = true;

@@ -269,7 +269,8 @@ export class TalkService implements BaseService {
 			// while the sequence was being reserved. Never retry on this edge.
 			if (
 				!guard && !chunks && to.startsWith("r") &&
-				await this.#requiresGroupKey(to)
+				this.client.e2ee?.guardGroupSends &&
+				(await this.#requiresGroupKey(to) || this.client.e2ee.sealingKnown(to))
 			) {
 				throw new InternalError("GroupKeyUnsafe", "Room encryption changed");
 			}
@@ -350,7 +351,11 @@ export class TalkService implements BaseService {
 		text: string;
 	}): Promise<CompactMessageResponse> {
 		const seqId = await this.client.getReqseq();
-		if (await this.#requiresGroupKey(options.to)) {
+		if (
+			await this.#requiresGroupKey(options.to) ||
+			(this.client.e2ee?.guardGroupSends &&
+				this.client.e2ee.sealingKnown(options.to))
+		) {
 			throw markNeverDispatched(
 				new InternalError("GroupKeyUnsafe", "Plain group send disabled"),
 			);

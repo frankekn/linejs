@@ -7,6 +7,8 @@ export interface Storage {
  * @classdesc Base Storage for LINE Client
  */
 export abstract class BaseStorage {
+	/** Check for retained key generations without exposing stored values. */
+	public hasKeyPrefix?(prefix: string): Promise<boolean>;
 	/**
 	 * @description Set a value.
 	 *

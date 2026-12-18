@@ -44,6 +44,12 @@ export class MemoryStorage extends BaseStorage {
 		this.data.clear();
 	}
 
+	public override hasKeyPrefix(prefix: string): Promise<boolean> {
+		return Promise.resolve(
+			[...this.data.keys()].some((key) => key.startsWith(prefix)),
+		);
+	}
+
 	public getAll(): Record<Storage["Key"], Storage["Value"]> {
 		return Object.fromEntries(this.data);
 	}

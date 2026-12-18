@@ -81,6 +81,7 @@ export class RequestClient {
 		headers: Record<string, string | undefined> = {},
 		timeout = this.client.config.timeout,
 		signal?: AbortSignal,
+		beforeDispatch?: () => void,
 	): Promise<T> {
 		if (this.client?.disabled) {
 			throw new InternalError(
@@ -99,6 +100,7 @@ export class RequestClient {
 			undefined,
 			timeout,
 			signal,
+			beforeDispatch,
 		);
 		return res.data.success;
 	}
@@ -129,6 +131,7 @@ export class RequestClient {
 		isReRequest: boolean = false,
 		timeout: number = this.client.config.timeout,
 		signal?: AbortSignal,
+		beforeDispatch?: () => void,
 	): Promise<ParsedThrift> {
 		const protocol = Protocols[protocolType];
 
@@ -170,13 +173,19 @@ export class RequestClient {
 			// @ts-expect-error: will fix cuz typescript version change
 			body: Trequest,
 		});
+		// Revalidate at the transport boundary, including after LEGY wrapping
+		// and token refresh. Do not abort a request already in flight.
+		const dispatch = (outgoing: Request) => {
+			beforeDispatch?.();
+			return this.client.fetch(outgoing);
+		};
 		const response = this.shouldUseLegyEncryptedRequest(path, headers)
-			? await this.legyTransport.fetch(request, this.client.fetch, {
+			? await this.legyTransport.fetch(request, dispatch, {
 				application: this.systemType,
 				userAgent: this.userAgent,
 				endpoint: this.client.legy.endpoint,
 			})
-			: await this.client.fetch(request);
+			: await dispatch(request);
 		const nextToken = response.headers.get("x-line-next-access");
 		if (nextToken) {
 			this.client.emit("update:authtoken", nextToken);
@@ -291,6 +300,7 @@ export class RequestClient {
 				true,
 				timeout,
 				signal,
+				beforeDispatch,
 			);
 		}
 		return res;

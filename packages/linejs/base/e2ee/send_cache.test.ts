@@ -3,6 +3,8 @@ import { Buffer } from "node:buffer";
 import nacl from "tweetnacl";
 import { InternalError, sendNeverDispatched } from "../core/utils/error.ts";
 import { TalkService } from "../service/talk/mod.ts";
+import { RequestClient } from "../request/mod.ts";
+import { MemoryStorage } from "../storage/memory.ts";
 import { E2EE } from "./mod.ts";
 
 /**
@@ -267,6 +269,217 @@ Deno.test("send: a restriction passes through untouched", async () => {
 	assertEquals(error.data.code, "ABUSE_BLOCK");
 	assertEquals(line.sends.length, 1);
 	assertEquals(line.record("u-peer")?.supported, true);
+});
+
+Deno.test("a missing group key never registers a replacement during reads or sends", async () => {
+	const line = makeLine({ groupKey: "NOT_FOUND" });
+	await assertRejects(() => line.e2ee.getE2EELocalPublicKey("c-group"));
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+});
+
+Deno.test("strict groups never trust a plain record, register a key, or mask restrictions", async () => {
+	for (const code of ["NOT_FOUND", "ABUSE_BLOCK"]) {
+		const line = makeLine({ groupKey: code });
+		line.e2ee.guardGroupSends = true;
+		await line.e2ee.rememberPeerE2EE("c-group", false);
+		const error = await assertRejects(
+			() => line.send("c-group"),
+			InternalError,
+		);
+		assert(sendNeverDispatched(error));
+		assertEquals(
+			error.type,
+			code === "NOT_FOUND" ? "GroupKeyUnsafe" : "RequestError",
+		);
+		assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+	}
+});
+
+Deno.test("a sealed room envelope blocks plain sends even before the self-key lookup completes", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	const wait = Promise.withResolvers<never>();
+	line.e2ee.getE2EESelfKeyData = () => wait.promise;
+	const incoming = line.e2ee.decryptE2EEMessage(
+		{
+			from: "u-peer",
+			to: "r-room",
+			toType: "ROOM",
+			contentType: "NONE",
+			contentMetadata: { e2eeVersion: "2" },
+			chunks: Array.from({ length: 5 }, () => Buffer.alloc(4, 1)),
+		} as never,
+	);
+	const during = await line.e2ee.requiresGroupKey("r-room");
+	wait.reject(new Error("synthetic key unavailable"));
+	await assertRejects(() => incoming);
+	assert(during && await line.e2ee.requiresGroupKey("r-room"));
+});
+
+Deno.test("refresh cannot replay a plain room send after sealing starts", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	line.store.set("refreshToken", "synthetic");
+	let sends = 0;
+	Object.assign(line.base, {
+		deviceDetails: {
+			device: "TEST",
+			appVersion: "1",
+			systemName: "TEST",
+			systemVersion: "1",
+		},
+		config: { timeout: 10000 },
+		legy: { encrypted: false },
+		log() {},
+		thrift: {
+			writeThrift: () => new Uint8Array([1]),
+			readThrift: () => ({ data: { 1: { code: "MUST_REFRESH_V3_TOKEN" } } }),
+			rename_data: (res: { data: Record<string, unknown> }) => {
+				res.data.e = res.data[1];
+			},
+		},
+		fetch: () => {
+			sends++;
+			return Promise.resolve(new Response(new Uint8Array([1])));
+		},
+		auth: { tryRefreshToken: () => line.e2ee.rememberPeerE2EE("r-room", true) },
+	});
+	line.base.request = new RequestClient(line.base as never);
+	const error = await assertRejects(() => line.send("r-room"), InternalError);
+	assertEquals(sends, 1);
+	assertEquals(error.type, "GroupKeyUnsafe");
+	assert(sendNeverDispatched(error));
+});
+
+Deno.test("a retained generation enforces sealing even without the current alias", async () => {
+	const line = makeLine({ groupKey: "NOT_FOUND" });
+	line.e2ee.guardGroupSends = true;
+	line.base.storage = new MemoryStorage({
+		...Object.fromEntries(line.store),
+		"e2eeGroupKeys:r-room:7": JSON.stringify({ keyId: 7 }),
+	});
+	assert(!await line.e2ee.requiresGroupKey("r-ro"));
+	assert(
+		sendNeverDispatched(
+			await assertRejects(() => line.send("r-room"), InternalError),
+		),
+	);
+	assertEquals(line.sends, []);
+	assertEquals(line.rpc, ["getLastE2EEGroupSharedKey"]);
+});
+
+Deno.test("a room key arriving during the final peer lookup forbids plain text", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	let reserved = false;
+	line.base.getReqseq = () => {
+		reserved = true;
+		return Promise.resolve(1);
+	};
+	const storage = line.base.storage as {
+		get(k: string): Promise<string | null>;
+	};
+	const get = storage.get;
+	storage.get = (key) => {
+		if (reserved && key === "e2eePeer:r-room") {
+			line.store.set("e2eeGroupKeys:r-room", JSON.stringify({ keyId: 7 }));
+		}
+		return get(key);
+	};
+	assert(sendNeverDispatched(await assertRejects(() => line.send("r-room"))));
+	assertEquals(line.sends, []);
+});
+
+Deno.test("a stale final key read cannot override a concurrent sealing decision", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	let reserved = false;
+	line.base.getReqseq = () => {
+		reserved = true;
+		return Promise.resolve(1);
+	};
+	const storage = line.base.storage as {
+		get(k: string): Promise<string | null>;
+	};
+	const get = storage.get;
+	storage.get = async (key) => {
+		const value = await get(key);
+		if (reserved && key === "e2eeGroupKeys:r-room") {
+			await line.e2ee.rememberPeerE2EE("r-room", true);
+			await line.e2ee.forgetPeerE2EE("r-room");
+		}
+		return value;
+	};
+	assert(sendNeverDispatched(await assertRejects(() => line.send("r-room"))));
+	assertEquals(line.sends, []);
+});
+
+Deno.test("room gaining a key while reserving the sequence cannot dispatch plain", async () => {
+	const line = makeLine();
+	line.e2ee.guardGroupSends = true;
+	line.base.getReqseq = () => {
+		line.store.set("e2eeGroupKeys:r-room", JSON.stringify({ keyId: 7 }));
+		return Promise.resolve(1);
+	};
+	assert(sendNeverDispatched(await assertRejects(() => line.send("r-room"))));
+	assertEquals(line.sends, []);
+});
+
+Deno.test("guard applies to encrypted rooms even with a stale plain record", async () => {
+	const room = makeLine();
+	room.e2ee.guardGroupSends = true;
+	await room.send("r-room");
+	await room.e2ee.rememberPeerE2EE("r-room", false);
+	const key = { keyId: 7, privKey: Buffer.alloc(32, 1).toString("base64") };
+	room.store.set("e2eeGroupKeys:r-room", JSON.stringify(key));
+	room.e2ee.getE2EELocalPublicKey = () => Promise.resolve(key);
+	const error = await assertRejects(() => room.send("r-room"), InternalError);
+	assertEquals(error.type, "GroupKeyUnsafe");
+	assert(sendNeverDispatched(error));
+	assertEquals(room.sends, [{ plaintext: true, encrypted: false }]);
+});
+
+Deno.test("strict group checks every send, including stickers, media and key rotation", async () => {
+	const line = makeLine({ sendReplies: ["E2EE_RETRY_PLAIN"] });
+	line.e2ee.guardGroupSends = true;
+	const to = "c-group", raw = Buffer.alloc(32, 1);
+	let keyId = 4;
+	line.e2ee.getE2EELocalPublicKey = () =>
+		Promise.resolve({ keyId, privKey: raw.toString("base64") });
+	for (
+		const attempt of [
+			() => line.send(to),
+			() => line.talk.sendMessage({ to, contentType: "STICKER" }),
+			() => line.talk.sendCompactPlainMessage({ to, text: SECRET }),
+		]
+	) {
+		const error = await assertRejects(attempt, InternalError);
+		assert(sendNeverDispatched(error));
+		assertEquals(error.type, "GroupKeyUnsafe");
+	}
+	await assertRejects(
+		() => line.e2ee.encryptE2EEMessage(to, { fileName: "file" }),
+		InternalError,
+	);
+	assertEquals(line.sends, []);
+	raw[0] = 8;
+	raw[31] = 64;
+	keyId++;
+	const chunks = await line.e2ee.encryptE2EEMessage(to, { fileName: "file" });
+	keyId++;
+	assert(
+		sendNeverDispatched(
+			await assertRejects(
+				() => line.talk.sendMessage({ to, chunks }),
+				InternalError,
+			),
+		),
+	);
+	const refused = await assertRejects(() => line.send(to), InternalError);
+	assertEquals(refused.data.code, "E2EE_RETRY_PLAIN");
+	assertEquals(line.sends, [{ plaintext: false, encrypted: true }]);
+	await line.send(to);
+	assertEquals(line.sends[1], { plaintext: false, encrypted: true });
 });
 
 Deno.test("send: an unknown group is asked for its key before the first send", async () => {

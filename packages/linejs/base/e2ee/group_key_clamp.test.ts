@@ -134,6 +134,48 @@ Deno.test("decryptE2EEMessageV2 — an unclamped group key reads both convention
 			isGroupKey,
 		)
 			.text;
+	const warnings: (string | undefined)[] = [];
+	e2ee.onGroupKeyWarning = (_chat, warning) => warnings.push(warning);
+	const observe = (chunks: Buffer[], at: number) =>
+		e2ee.decryptE2EEMessageV2(
+			"c-group",
+			"u-sender",
+			chunks,
+			groupKey,
+			senderPub,
+			2,
+			0,
+			true,
+			at,
+		);
+	observe(fromApp, 10);
+	const damaged = fromLinejs.map((b) => Buffer.from(b));
+	damaged[1][0] ^= 1;
+	assertThrows(() => observe(damaged, 11));
+	assertEquals(warnings, ["legacy"]);
+	observe(fromLinejs, 9);
+	assertEquals(warnings, ["legacy", "mixed"]);
+	const safe = clampX25519(crypto.randomBytes(32));
+	const next = groupMessage(
+		e2ee,
+		sharedKey(safe, senderPub),
+		e2ee.generateAAD("c-group", "u-sender", 3, 8, 2, 0),
+		"next",
+	);
+	next[4][3] = 8;
+	e2ee.decryptE2EEMessageV2(
+		"c-group",
+		"u-sender",
+		next,
+		safe,
+		senderPub,
+		2,
+		0,
+		true,
+		12,
+	);
+	observe(fromApp, 10);
+	assertEquals(warnings, ["legacy", "mixed", undefined]);
 	assertEquals(read(fromApp, true), "app");
 	assertEquals(read(fromLinejs, true), "linejs");
 	assertThrows(() => read(fromApp, false));

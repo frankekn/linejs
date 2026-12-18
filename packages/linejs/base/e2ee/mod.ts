@@ -227,6 +227,103 @@ export function x25519Unclamped(
 
 export class E2EE {
 	readonly client: BaseClient;
+	/** Require a usable current key before sending to a group. */
+	public guardGroupSends = false;
+	/** A notification carries no key material or message text. */
+	public onGroupKeyWarning?: (
+		chat: string,
+		warning: "legacy" | "mixed" | "missing" | undefined,
+	) => void;
+	// Track only the latest generation seen per chat, within this client.
+	private groupStatus = new Map<
+		string,
+		{
+			id: number;
+			at: number;
+			modes: number;
+			warning?: "legacy" | "mixed" | "missing";
+		}
+	>();
+
+	private observeGroup(
+		mid: string,
+		id: number,
+		at: number,
+		legacy: boolean,
+		mode = 0,
+	): void {
+		if (!this.onGroupKeyWarning || !Number.isFinite(at)) return;
+		const last = this.groupStatus.get(mid);
+		if (last && last.id !== id && at <= last.at) return;
+		const same = last?.id === id;
+		const modes = (same ? last.modes : 0) | mode;
+		const warning = id < 0
+			? "missing"
+			: legacy
+			? (modes === 3 ? "mixed" : "legacy")
+			: undefined;
+		this.groupStatus.set(mid, {
+			id,
+			at: same ? Math.max(last.at, at) : at,
+			modes,
+			warning,
+		});
+		if (last?.warning !== warning) this.onGroupKeyWarning(mid, warning);
+	}
+
+	// A room can start plain. Once this client learns otherwise, neither a
+	// stale storage read nor forgetting a peer record can make it plain again.
+	private readonly sealedRooms = new Set<string>();
+
+	/** Synchronous final check after the last await before dispatch. */
+	public sealingKnown(mid: string): boolean {
+		return this.guardGroupSends && (mid.startsWith("c") ||
+			(mid.startsWith("r") &&
+				(this.sealedRooms.has(mid) || this.groupStatus.has(mid))));
+	}
+
+	/** Legacy rooms start plain only when there is no evidence of sealing. */
+	public async requiresGroupKey(mid: string): Promise<boolean> {
+		if (!this.guardGroupSends) return false;
+		if (this.sealingKnown(mid)) return true;
+		if (!mid.startsWith("r")) return false;
+		if (
+			(await this.readPeerRecord(mid))?.supported ||
+			// A cancelled unwrap can commit the generation but skip the alias.
+			await this.client.storage.hasKeyPrefix?.(`e2eeGroupKeys:${mid}:`) ||
+			await this.client.storage.get(`e2eeGroupKeys:${mid}`)
+		) {
+			this.sealedRooms.add(mid);
+		}
+		return this.sealingKnown(mid);
+	}
+
+	/** Check the actual generation used by this send, never a history cache hint. */
+	public async groupSendKey(mid: string): Promise<GroupKey> {
+		let group: GroupKey;
+		try {
+			group = await this.getE2EELocalPublicKey(mid) as GroupKey;
+		} catch (error) {
+			if (
+				this.guardGroupSends && /^[cr]/.test(mid) &&
+				error instanceof InternalError && error.data?.code === "NOT_FOUND"
+			) {
+				this.observeGroup(mid, -1, Date.now(), false);
+				throw new InternalError("GroupKeyUnsafe", "Group key unavailable");
+			}
+			throw error;
+		}
+		if (this.guardGroupSends && /^[cr]/.test(mid)) {
+			const raw = Buffer.from(group.privKey, "base64");
+			const unsafe = raw.length !== 32 || !isClampedX25519(raw);
+			this.observeGroup(mid, group.keyId, Date.now(), unsafe);
+			if (unsafe) {
+				throw new InternalError("GroupKeyUnsafe", "Incompatible group key");
+			}
+		}
+		return group;
+	}
+
 	private loginKey?: { keyId: number | string; privKey: Buffer };
 	constructor(client: BaseClient) {
 		this.client = client;
@@ -400,6 +497,7 @@ export class E2EE {
 		mid: string,
 		supported: boolean,
 	): Promise<void> {
+		if (supported && mid.startsWith("r")) this.sealedRooms.add(mid);
 		await this.writePeerRecord(mid, { supported });
 	}
 
@@ -613,6 +711,10 @@ export class E2EE {
 				this.e2eeLog("getE2EELocalPublicKeyInvalidGroupKeyId", mid);
 				requestedKeyId = undefined;
 			}
+			// The envelope already establishes sealing, even on a cache hit.
+			if (requestedKeyId !== undefined && mid.startsWith("r")) {
+				this.sealedRooms.add(mid);
+			}
 			const cached = await this.getCachedE2EEGroupKey(
 				mid,
 				requestedKeyId,
@@ -653,27 +755,15 @@ export class E2EE {
 				}
 			}
 			if (!e2eeGroupSharedKey) {
-				try {
-					e2eeGroupSharedKey = await this.client.talk
-						.getLastE2EEGroupSharedKey({
-							keyVersion: 2,
-							chatMid: mid,
-						}, signal);
-				} catch (error) {
-					if (
-						error instanceof InternalError &&
-						error.data.code == "NOT_FOUND"
-					) {
-						e2eeGroupSharedKey = await this.tryRegisterE2EEGroupKey(
-							mid,
-							signal,
-						);
-					} else {
-						throw error;
-					}
-				}
+				// A lookup, including a history read, must never change the group's key.
+				e2eeGroupSharedKey = await this.client.talk.getLastE2EEGroupSharedKey({
+					keyVersion: 2,
+					chatMid: mid,
+				}, signal);
 			}
 			signal?.throwIfAborted();
+			// Publish before unwrap or persistence can yield to a plain send.
+			if (e2eeGroupSharedKey && mid.startsWith("r")) this.sealedRooms.add(mid);
 			return await this.unwrapE2EEGroupSharedKey(
 				mid,
 				e2eeGroupSharedKey,
@@ -1170,8 +1260,7 @@ export class E2EE {
 			receiverKeyId = receiver.keyId;
 			keyData = this.generateSharedSecret(privateKey, receiver.key);
 		} else {
-			const groupK =
-				(await this.getE2EELocalPublicKey(to, undefined)) as GroupKey;
+			const groupK = await this.groupSendKey(to);
 			const privK = Buffer.from(groupK.privKey, "base64");
 			const pubK = Buffer.from(selfKeyData.pubKey, "base64");
 			receiverKeyId = groupK.keyId;
@@ -1343,7 +1432,15 @@ export class E2EE {
 		return Buffer.concat([encrypted, tag]);
 	}
 
+	// Even a failed or delayed self-key lookup must not leave a room plain.
+	private noteEnvelope(message: Message): void {
+		if (message.to?.startsWith("r") && message.chunks?.length) {
+			this.sealedRooms.add(message.to);
+		}
+	}
+
 	public async decryptE2EEMessage(messageObj: Message): Promise<Message> {
+		this.noteEnvelope(messageObj);
 		if (
 			(messageObj.contentType === "NONE" ||
 				messageObj.contentType === LINETypes.enums.ContentType.NONE) &&
@@ -1376,6 +1473,7 @@ export class E2EE {
 		messageObj: Message,
 		isSelf = false,
 	): Promise<[string, Record<string, string>]> {
+		this.noteEnvelope(messageObj);
 		const _from = messageObj.from;
 		const to = messageObj.to;
 		if (_from === this.client.profile?.mid) {
@@ -1437,6 +1535,7 @@ export class E2EE {
 				parseInt(specVersion),
 				contentType as number,
 				isGroupKey,
+				Number(messageObj.createdTime),
 			);
 		} else {
 			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK, isGroupKey);
@@ -1464,6 +1563,7 @@ export class E2EE {
 		messageObj: Message,
 		isSelf = false,
 	): Promise<Location | undefined> {
+		this.noteEnvelope(messageObj);
 		const _from = messageObj.from;
 		if (_from === this.client.profile?.mid) {
 			isSelf = true;
@@ -1549,6 +1649,7 @@ export class E2EE {
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>> {
 		signal?.throwIfAborted();
+		this.noteEnvelope(messageObj);
 		const _from = messageObj.from;
 		const to = messageObj.to;
 		if (_from === this.client.profile?.mid) {
@@ -1725,6 +1826,7 @@ export class E2EE {
 		contentType = 0,
 		/** True when `privK` is a group shared key. */
 		isGroupKey = false,
+		createdTime?: number,
 	): Record<string, unknown> {
 		const salt = chunks[0];
 		const message = chunks[1];
@@ -1745,21 +1847,32 @@ export class E2EE {
 			pubK,
 			isGroupKey,
 		);
-		if (fallbacks.length) {
-			try {
-				return this.#decryptV2WithSecret(salt, message, sign, aad, aesKey);
-			} catch (error) {
-				this.e2eeLog("decryptE2EEMessageV2UnclampedFailed", String(error));
-				return this.#decryptV2WithSecret(
-					salt,
-					message,
-					sign,
-					aad,
-					fallbacks[0],
-				);
-			}
+		let result: Record<string, unknown>;
+		let mode = 1;
+		try {
+			result = this.#decryptV2WithSecret(salt, message, sign, aad, aesKey);
+		} catch (error) {
+			if (!fallbacks.length) throw error;
+			result = this.#decryptV2WithSecret(
+				salt,
+				message,
+				sign,
+				aad,
+				fallbacks[0],
+			);
+			mode = 2;
 		}
-		return this.#decryptV2WithSecret(salt, message, sign, aad, aesKey);
+		// Count only authenticated reads. A failed tag is not evidence of a mode.
+		if (isGroupKey && createdTime !== undefined && /^[cr]/.test(to)) {
+			this.observeGroup(
+				to,
+				receiverKeyId,
+				createdTime,
+				fallbacks.length > 0,
+				mode,
+			);
+		}
+		return result;
 	}
 
 	#decryptV2WithSecret(

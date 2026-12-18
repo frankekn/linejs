@@ -37,6 +37,15 @@ export interface SendMessageOptions {
 	e2ee?: boolean;
 }
 
+function matchesGroupKey(
+	chunks: readonly (string | Uint8Array)[],
+	id: number,
+): boolean {
+	const bytes = chunks[4];
+	return bytes instanceof Uint8Array && bytes.length === 4 &&
+		new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) === id;
+}
+
 /** LINE asks for a plain send: Letter Sealing is off for this chat. */
 const E2EE_PLAIN_CODES = new Set([
 	"E2EE_RETRY_PLAIN",
@@ -146,6 +155,11 @@ export class TalkService implements BaseService {
 	 * @throws Will throw an error if the message sending fails.
 	 */
 	async sendMessage(options: SendMessageOptions): Promise<LINETypes.Message> {
+		// A cached plain decision or a retry code cannot bypass strict group
+		// policy. Encrypted text checks its actual key in encryptE2EEMessage.
+		if (await this.#requiresGroupKey(options.to)) {
+			return await this.#sendMessageOnce(options, true, true);
+		}
 		const automatic = options.e2ee === undefined && !options.chunks &&
 			Boolean(options.text || options.location);
 		if (!automatic) {
@@ -201,9 +215,30 @@ export class TalkService implements BaseService {
 		}
 	}
 
+	async #requiresGroupKey(to: string): Promise<boolean> {
+		if (!this.client.e2ee?.guardGroupSends) return false;
+		try {
+			return await this.client.e2ee.requiresGroupKey(to);
+		} catch (error) {
+			throw markNeverDispatched(error);
+		}
+	}
+
+	#plainRoomGuard(to: string): (() => void) | undefined {
+		if (!to.startsWith("r") || !this.client.e2ee?.guardGroupSends) return;
+		return () => {
+			if (this.client.e2ee.sealingKnown(to)) {
+				throw markNeverDispatched(
+					new InternalError("GroupKeyUnsafe", "Room encryption changed"),
+				);
+			}
+		};
+	}
+
 	async #sendMessageOnce(
 		options: SendMessageOptions,
 		encrypt: boolean,
+		guard = false,
 	): Promise<LINETypes.Message> {
 		const { to, relatedMessageId } = options;
 		const contentType = options.contentType ?? "NONE";
@@ -212,6 +247,17 @@ export class TalkService implements BaseService {
 		let message: NestedArray;
 		// Nothing has left this client until the request below is sent.
 		try {
+			if (
+				guard && (chunks || !(text || location))
+			) {
+				// Stickers carry metadata only. Uploaded media already has chunks.
+				const key = await this.client.e2ee.groupSendKey(to);
+				if (
+					chunks && (text || location || !matchesGroupKey(chunks, key.keyId))
+				) {
+					throw new InternalError("GroupKeyUnsafe", "Group key changed");
+				}
+			}
 			if (encrypt && !chunks && (text || location)) {
 				chunks = await this.client.e2ee.encryptE2EEMessage(
 					to,
@@ -229,8 +275,18 @@ export class TalkService implements BaseService {
 				location = undefined;
 			}
 
+			const seq = await this.client.getReqseq();
+			// A previously plain room may have received its first sealed message
+			// while the sequence was being reserved. Never retry on this edge.
+			if (
+				!guard && !chunks && to.startsWith("r") &&
+				this.client.e2ee?.guardGroupSends &&
+				(await this.#requiresGroupKey(to) || this.client.e2ee.sealingKnown(to))
+			) {
+				throw new InternalError("GroupKeyUnsafe", "Room encryption changed");
+			}
 			message = LINEStruct.sendMessage_args({
-				seq: await this.client.getReqseq(),
+				seq,
 				message: {
 					reactions: undefined,
 					to,
@@ -262,6 +318,10 @@ export class TalkService implements BaseService {
 				this.protocolType,
 				true,
 				this.requestPath,
+				undefined,
+				undefined,
+				undefined,
+				!guard && !chunks ? this.#plainRoomGuard(to) : undefined,
 			);
 		} catch (error) {
 			// request() throws ClientClosed only before it sends anything.
@@ -275,7 +335,10 @@ export class TalkService implements BaseService {
 	async sendCompactMessage(
 		options: SendCompactMessageOptions,
 	): Promise<CompactMessageResponse> {
-		if (options.chunks || options.e2ee === true) {
+		if (
+			options.chunks || options.e2ee === true ||
+			await this.#requiresGroupKey(options.to)
+		) {
 			return this.sendCompactE2EEMessage(options);
 		}
 		if (options.text === undefined) {
@@ -303,11 +366,22 @@ export class TalkService implements BaseService {
 		text: string;
 	}): Promise<CompactMessageResponse> {
 		const seqId = await this.client.getReqseq();
+		if (
+			await this.#requiresGroupKey(options.to) ||
+			(this.client.e2ee?.guardGroupSends &&
+				this.client.e2ee.sealingKnown(options.to))
+		) {
+			throw markNeverDispatched(
+				new InternalError("GroupKeyUnsafe", "Plain group send disabled"),
+			);
+		}
 		const body = packCompactPlainMessage(seqId, options.to, options.text);
 		return await this.#requestCompactMessage(
 			COMPACT_PLAIN_MESSAGE_ENDPOINT,
 			seqId,
 			body,
+			false,
+			this.#plainRoomGuard(options.to),
 		);
 	}
 
@@ -317,6 +391,16 @@ export class TalkService implements BaseService {
 		chunks?: readonly Uint8Array[];
 	}): Promise<CompactMessageResponse> {
 		let chunks = options.chunks;
+		if (
+			chunks && await this.#requiresGroupKey(options.to)
+		) {
+			const key = await this.client.e2ee.groupSendKey(options.to);
+			if (!matchesGroupKey(chunks, key.keyId)) {
+				throw markNeverDispatched(
+					new InternalError("GroupKeyUnsafe", "Group key changed"),
+				);
+			}
+		}
 		if (!chunks) {
 			if (options.text === undefined) {
 				throw new TypeError("sendCompactE2EEMessage requires text or chunks");
@@ -340,6 +424,7 @@ export class TalkService implements BaseService {
 		seqId: number,
 		body: Uint8Array,
 		isRetry = false,
+		beforeDispatch?: () => void,
 	): Promise<CompactMessageResponse> {
 		if (this.client?.disabled) {
 			throw new InternalError(
@@ -358,6 +443,7 @@ export class TalkService implements BaseService {
 			body,
 		});
 		const requestBody = Uint8Array.from(body).buffer as ArrayBuffer;
+		beforeDispatch?.();
 		const response = await this.client.fetch(
 			`https://${this.client.request.endpoint}${path}`,
 			{
@@ -394,7 +480,13 @@ export class TalkService implements BaseService {
 				await this.client.storage.get("refreshToken")
 			) {
 				await this.client.auth.tryRefreshToken(undefined, requestAuthToken);
-				return await this.#requestCompactMessage(path, seqId, body, true);
+				return await this.#requestCompactMessage(
+					path,
+					seqId,
+					body,
+					true,
+					beforeDispatch,
+				);
 			}
 			throw error;
 		}

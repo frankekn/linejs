@@ -435,9 +435,11 @@ export class TalkService implements BaseService {
 		beforeDispatch?: () => void,
 	): Promise<CompactMessageResponse> {
 		if (this.client?.disabled) {
-			throw new InternalError(
-				"ClientClosed",
-				"Request aborted: client has been disabled (logged out)",
+			throw markNeverDispatched(
+				new InternalError(
+					"ClientClosed",
+					"Request aborted: client has been disabled (logged out)",
+				),
 			);
 		}
 		const requestAuthToken = this.client.authToken;

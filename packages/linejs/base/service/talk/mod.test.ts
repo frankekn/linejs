@@ -345,3 +345,46 @@ Deno.test("sendCompactE2EEMessage marks GroupKeyUnsafe as sendNeverDispatched", 
 	assert(sendNeverDispatched(error));
 	assertEquals(fetches, 0);
 });
+
+Deno.test("compact sends mark ClientClosed aborts before dispatch as sendNeverDispatched", async () => {
+	let fetches = 0;
+	const newClient = () => {
+		const base = new BaseClient({
+			device: "IOSIPAD",
+			fetch: () => {
+				fetches++;
+				return Promise.resolve(new Response(new Uint8Array([1])));
+			},
+		});
+		base.getReqseq = () => {
+			base.disabled = true;
+			return Promise.resolve(1);
+		};
+		return base;
+	};
+
+	const plainErr = await assertRejects(() =>
+		newClient().talk.sendCompactPlainMessage({
+			to: "u" + "00".repeat(16),
+			text: "hi",
+		})
+	);
+	assert(plainErr instanceof InternalError && plainErr.type === "ClientClosed");
+	assert(sendNeverDispatched(plainErr));
+
+	const e2eeErr = await assertRejects(() =>
+		newClient().talk.sendCompactE2EEMessage({
+			to: "u" + "00".repeat(16),
+			chunks: [
+				new Uint8Array(16),
+				new Uint8Array(16),
+				new Uint8Array(12),
+				new Uint8Array(4),
+				new Uint8Array([0, 0, 0, 1]),
+			],
+		})
+	);
+	assert(e2eeErr instanceof InternalError && e2eeErr.type === "ClientClosed");
+	assert(sendNeverDispatched(e2eeErr));
+	assertEquals(fetches, 0);
+});

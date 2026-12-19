@@ -17,25 +17,1318 @@ const OBS_ERROR_BODY_TIMEOUT_MS = 2_000;
 const OBS_RESTRICTION_CODE = /\b(ABUSE_BLOCK|BANNED|EXCESSIVE_ACCESS)\b/;
 const OBS_EXACT_RESTRICTION_CODE = /^(ABUSE_BLOCK|BANNED|EXCESSIVE_ACCESS)$/;
 const OBS_MAX_CODE_LEN = 16;
-// Single-quoted URLs allow internal apostrophes unless followed by a closing
-// delimiter, end of segment, or an HTML-like attribute (`alt=`).
-const OBS_URL_PATTERN =
-	/'(?:[a-z][a-z0-9+.-]*:\/\/(?:[^\s'<>"]|'(?![\s<>"}\]):,;]|$|[a-z_][a-z0-9_-]*=))+|\/\/[a-z0-9_~%@[\]-]+(?:[.:][a-z0-9._~%:@[\]-]*(?:[/?#](?:[^\s'<>"]|'(?![\s<>"}\]):,;]|$|[a-z_][a-z0-9_-]*=))*)?|[/?#](?:[^\s'<>"]|'(?![\s<>"}\]):,;]|$|[a-z_][a-z0-9_-]*=))*))'?|(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s"<>]+|(?:^|[\s"(\[{<=,;])\/\/[a-z0-9_~%@[\]-]+(?:[.:][a-z0-9._~%:@[\]-]*(?:[/?#][^\s"<>]*)?|[/?#][^\s"<>]*)/gi;
+const OBS_WS_CHAR = /\s/;
+const OBS_IRI_HOST_CHAR = /[\p{L}\p{N}\p{M}]/u;
 
 function isJsonWs(ch: string): boolean {
 	return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
 }
 
-function isPlainBoundary(ch: string): boolean {
+function isPlainBoundary(ch: string, code: number): boolean {
 	return (
 		ch === " " ||
 		ch === "\t" ||
 		ch === "\n" ||
 		ch === "\r" ||
+		ch === "\f" ||
+		ch === "\v" ||
 		ch === "<" ||
 		ch === ">" ||
-		ch === '"'
+		ch === '"' ||
+		(code >= 0xa0 && OBS_WS_CHAR.test(ch))
 	);
+}
+
+function isAlphaCode(code: number): boolean {
+	return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function isAttrFirstCode(code: number): boolean {
+	return isAlphaCode(code) || code === 0x5f;
+}
+
+function isHtmlAttrRestCode(code: number): boolean {
+	return isWordCode(code) || code === 0x2d || code === 0x3a;
+}
+
+function isSchemeRestCode(code: number): boolean {
+	return (
+		isAlphaCode(code) ||
+		isAsciiDigit(code) ||
+		code === 0x2b ||
+		code === 0x2d ||
+		code === 0x2e
+	);
+}
+
+function isNetpathHostLabelCp(cp: number): boolean {
+	return (
+		isWordCode(cp) ||
+		cp === 0x7e ||
+		cp === 0x25 ||
+		cp === 0x2d ||
+		(cp >= 0x80 && OBS_IRI_HOST_CHAR.test(String.fromCodePoint(cp)))
+	);
+}
+
+function isNetpathUserinfoCp(cp: number): boolean {
+	return (
+		isNetpathHostLabelCp(cp) ||
+		cp === 0x2e ||
+		cp === 0x3a ||
+		cp === 0x2b ||
+		cp === 0x24
+	);
+}
+
+function isUnquotedHostCp(cp: number): boolean {
+	return isNetpathHostLabelCp(cp) || cp === 0x2e || cp === 0x3a;
+}
+
+function matchSchemePrefix(seg: string, start: number): number {
+	if (start >= seg.length) return -1;
+	if (start > 0 && isSchemeRestCode(seg.charCodeAt(start - 1))) return -1;
+	if (!isAlphaCode(seg.charCodeAt(start))) return -1;
+	let i = start + 1;
+	while (i < seg.length && isSchemeRestCode(seg.charCodeAt(i))) i++;
+	if (
+		i + 2 < seg.length &&
+		seg[i] === ":" &&
+		seg[i + 1] === "/" &&
+		seg[i + 2] === "/"
+	) {
+		return i + 3;
+	}
+	return -1;
+}
+
+function matchPendingSchemeAtEnd(seg: string, start: number): boolean {
+	if (start >= seg.length) return false;
+	if (start > 0 && isSchemeRestCode(seg.charCodeAt(start - 1))) return false;
+	if (!isAlphaCode(seg.charCodeAt(start))) return false;
+	let i = start + 1;
+	while (i < seg.length && isSchemeRestCode(seg.charCodeAt(i))) i++;
+	return (
+		(i + 1 === seg.length && seg[i] === ":") ||
+		(i + 2 === seg.length && seg[i] === ":" && seg[i + 1] === "/")
+	);
+}
+
+type PendingNetpathKind =
+	| "none"
+	| "host"
+	| "userinfo"
+	| "after_at"
+	| "post_at_host"
+	| "ipv6_addr"
+	| "ipv6_zone";
+
+type UnquotedUrlHostKind = "none" | "pre_at" | "post_at";
+
+type NetpathPending = {
+	kind: "pending";
+	state: Exclude<PendingNetpathKind, "none">;
+	hasFallbackHost: boolean;
+	sawUserinfoOnly: boolean;
+	atIndex: number;
+	bracketIndex: number;
+	hasZoneChar: boolean;
+};
+
+type NetpathMatch =
+	| { kind: "none" }
+	| NetpathPending
+	| { kind: "url_full"; bodyStart: number }
+	| { kind: "url_host"; end: number; allowAt: boolean };
+
+function isPendingNetpathStayCp(
+	state: Exclude<PendingNetpathKind, "none">,
+	ch: string,
+	cp: number,
+): boolean {
+	if (state === "host" || state === "post_at_host") {
+		return isNetpathHostLabelCp(cp);
+	}
+	if (state === "userinfo") return isNetpathUserinfoCp(cp);
+	if (state === "after_at") return false;
+	if (state === "ipv6_addr") {
+		return ch === ":" || ch === "." || (cp <= 0xffff && isHexDigit(cp));
+	}
+	return (
+		ch === "." ||
+		ch === "-" ||
+		ch === "~" ||
+		ch === "%" ||
+		(cp <= 0xffff && isWordCode(cp))
+	);
+}
+
+function scanUrlHostTail(
+	seg: string,
+	start: number,
+	allowAt: boolean,
+): NetpathMatch {
+	let i = start;
+	while (i < seg.length) {
+		const ch = seg[i];
+		if (ch === "/" || ch === "?" || ch === "#") {
+			return { kind: "url_full", bodyStart: i + 1 };
+		}
+		const cp = seg.codePointAt(i) ?? 0;
+		if (!isUnquotedHostCp(cp)) break;
+		i += cp > 0xffff ? 2 : 1;
+	}
+	return { kind: "url_host", end: i, allowAt };
+}
+
+function matchIpv6NetpathHost(
+	seg: string,
+	bracketPos: number,
+	hasFallbackHost = false,
+	sawUserinfoOnly = false,
+	atIndex = -1,
+): NetpathMatch {
+	let i = bracketPos + 1;
+	let sawColon = false;
+	let inZone = false;
+	let hasZoneChar = false;
+	while (i < seg.length) {
+		const ch = seg[i];
+		const code = seg.charCodeAt(i);
+		if (ch === "]") {
+			if (!sawColon || (inZone && !hasZoneChar)) return { kind: "none" };
+			return scanUrlHostTail(seg, i + 1, false);
+		}
+		if (inZone) {
+			if (
+				!isWordCode(code) &&
+				ch !== "." &&
+				ch !== "-" &&
+				ch !== "~" &&
+				ch !== "%"
+			) {
+				return { kind: "none" };
+			}
+			hasZoneChar = true;
+		} else if (ch === ":") {
+			sawColon = true;
+		} else if (ch === "%") {
+			if (!sawColon) return { kind: "none" };
+			inZone = true;
+		} else if (!isHexDigit(code) && ch !== ".") {
+			return { kind: "none" };
+		}
+		i++;
+	}
+	return {
+		kind: "pending",
+		state: inZone ? "ipv6_zone" : "ipv6_addr",
+		hasFallbackHost,
+		sawUserinfoOnly,
+		atIndex,
+		bracketIndex: bracketPos,
+		hasZoneChar,
+	};
+}
+
+function matchNetpathHost(
+	seg: string,
+	start: number,
+	finalCheck: boolean,
+): NetpathMatch {
+	if (
+		start + 1 >= seg.length ||
+		seg[start] !== "/" ||
+		seg[start + 1] !== "/"
+	) {
+		return { kind: "none" };
+	}
+	const i = start + 2;
+	if (i >= seg.length) {
+		return {
+			kind: "pending",
+			state: "host",
+			hasFallbackHost: false,
+			sawUserinfoOnly: false,
+			atIndex: -1,
+			bracketIndex: -1,
+			hasZoneChar: false,
+		};
+	}
+	if (seg[i] === "[") {
+		return matchIpv6NetpathHost(seg, i);
+	}
+	let hasHostLabel = false;
+	let firstHostSep = -1;
+	let sawUserinfoOnly = false;
+	let hostEndBeforeUserinfoOnly = -1;
+	let u = i;
+	while (u < seg.length) {
+		const cp = seg.codePointAt(u) ?? 0;
+		if (!isNetpathUserinfoCp(cp)) break;
+		if (cp === 0x2b || cp === 0x24) {
+			sawUserinfoOnly = true;
+			if (firstHostSep !== -1 && hostEndBeforeUserinfoOnly === -1) {
+				hostEndBeforeUserinfoOnly = u;
+			}
+		} else if (cp === 0x2e || cp === 0x3a) {
+			if (!sawUserinfoOnly) {
+				if (hasHostLabel) {
+					if (firstHostSep === -1) firstHostSep = u;
+				} else {
+					sawUserinfoOnly = true;
+				}
+			}
+		} else if (!sawUserinfoOnly && firstHostSep === -1) {
+			hasHostLabel = true;
+		}
+		u += cp > 0xffff ? 2 : 1;
+	}
+	const fallbackHost = (): NetpathMatch => {
+		if (firstHostSep !== -1) {
+			const end = hostEndBeforeUserinfoOnly !== -1
+				? hostEndBeforeUserinfoOnly
+				: u;
+			return {
+				kind: "url_host",
+				end,
+				allowAt: hostEndBeforeUserinfoOnly === -1,
+			};
+		}
+		return { kind: "none" };
+	};
+	if (u >= seg.length) {
+		if (sawUserinfoOnly) {
+			return finalCheck ? fallbackHost() : {
+				kind: "pending",
+				state: "userinfo",
+				hasFallbackHost: firstHostSep !== -1,
+				sawUserinfoOnly: true,
+				atIndex: -1,
+				bracketIndex: -1,
+				hasZoneChar: false,
+			};
+		}
+		if (firstHostSep !== -1) {
+			return { kind: "url_host", end: seg.length, allowAt: true };
+		}
+		if (hasHostLabel) {
+			return {
+				kind: "pending",
+				state: "host",
+				hasFallbackHost: false,
+				sawUserinfoOnly: false,
+				atIndex: -1,
+				bracketIndex: -1,
+				hasZoneChar: false,
+			};
+		}
+		return { kind: "none" };
+	}
+	if (seg[u] === "@") {
+		const hostStart = u + 1;
+		if (hostStart >= seg.length) {
+			return finalCheck ? fallbackHost() : {
+				kind: "pending",
+				state: "after_at",
+				hasFallbackHost: firstHostSep !== -1,
+				sawUserinfoOnly,
+				atIndex: u,
+				bracketIndex: -1,
+				hasZoneChar: false,
+			};
+		}
+		if (seg[hostStart] === "[") {
+			const ipv6 = matchIpv6NetpathHost(
+				seg,
+				hostStart,
+				firstHostSep !== -1,
+				sawUserinfoOnly,
+				u,
+			);
+			if (ipv6.kind === "pending" && finalCheck) return fallbackHost();
+			return ipv6.kind !== "none" ? ipv6 : fallbackHost();
+		}
+		let h = hostStart;
+		let hasPostHost = false;
+		while (h < seg.length) {
+			const cp = seg.codePointAt(h) ?? 0;
+			if (!isNetpathHostLabelCp(cp)) break;
+			hasPostHost = true;
+			h += cp > 0xffff ? 2 : 1;
+		}
+		if (!hasPostHost) return fallbackHost();
+		if (h >= seg.length) {
+			return finalCheck ? fallbackHost() : {
+				kind: "pending",
+				state: "post_at_host",
+				hasFallbackHost: firstHostSep !== -1,
+				sawUserinfoOnly,
+				atIndex: u,
+				bracketIndex: -1,
+				hasZoneChar: false,
+			};
+		}
+		const hch = seg[h];
+		if (hch === "/" || hch === "?" || hch === "#") {
+			return { kind: "url_full", bodyStart: h + 1 };
+		}
+		if (hch === "." || hch === ":") {
+			return scanUrlHostTail(seg, h + 1, false);
+		}
+		return fallbackHost();
+	}
+	if (seg[u] === "/" || seg[u] === "?" || seg[u] === "#") {
+		if (!sawUserinfoOnly && hasHostLabel) {
+			return { kind: "url_full", bodyStart: u + 1 };
+		}
+		return fallbackHost();
+	}
+	return fallbackHost();
+}
+
+function compactPendingNetpath(
+	seg: string,
+	netpathStart: number,
+	np: NetpathPending,
+	prefix: string,
+): string | undefined {
+	if (seg.length - netpathStart <= 64) return undefined;
+	const lastChar = seg[seg.length - 1];
+	let tailWordStart = seg.length;
+	while (
+		tailWordStart > netpathStart &&
+		seg.charCodeAt(tailWordStart - 1) <= 0x7f &&
+		isWordCode(seg.charCodeAt(tailWordStart - 1))
+	) {
+		tailWordStart--;
+	}
+	const hasLongTailWord = seg.length - tailWordStart > OBS_MAX_CODE_LEN;
+	const compactable = np.state === "after_at" ||
+		hasLongTailWord ||
+		((np.state === "host" || np.state === "post_at_host") &&
+			(lastChar === "-" || lastChar === "~" || lastChar === "%")) ||
+		(np.state === "userinfo" &&
+			(lastChar === "+" ||
+				lastChar === "$" ||
+				lastChar === "-" ||
+				lastChar === "~" ||
+				lastChar === "%")) ||
+		(np.state === "ipv6_zone" &&
+			np.hasZoneChar &&
+			(lastChar === "." ||
+				lastChar === "-" ||
+				lastChar === "~" ||
+				lastChar === "%"));
+	if (!compactable) return undefined;
+	const startsWithBareClose = prefix.length === 2 &&
+		prefix[0] === "'" &&
+		classifyBareTokenClosingHere(seg, netpathStart + 2, false) === "close";
+	const prevCodePointAt = (idx: number, minIdx: number): string => {
+		const lastUnit = seg.charCodeAt(idx - 1);
+		if (
+			lastUnit >= 0xdc00 &&
+			lastUnit <= 0xdfff &&
+			idx - 2 >= minIdx
+		) {
+			const hiUnit = seg.charCodeAt(idx - 2);
+			if (hiUnit >= 0xd800 && hiUnit <= 0xdbff) {
+				return seg.slice(idx - 2, idx);
+			}
+		}
+		return seg[idx - 1];
+	};
+	const extractPreCode = (preEnd: number): string | undefined =>
+		OBS_RESTRICTION_CODE.exec(
+			scrubPlainUrls(seg.slice(netpathStart, preEnd), true, false, false)
+				.scrubbed,
+		)?.[1];
+	const analyzeSchemeBoundary = (
+		slice: string,
+		code: string | undefined,
+	): { codeSurvives: boolean; canStartTrailingScheme: boolean } => {
+		const { scrubbed: probed, unquotedUrlToEnd } = scrubPlainUrls(
+			slice + "://x",
+			true,
+			false,
+			false,
+		);
+		return {
+			codeSurvives: code !== undefined &&
+				OBS_RESTRICTION_CODE.exec(probed)?.[1] === code,
+			canStartTrailingScheme: unquotedUrlToEnd,
+		};
+	};
+	const makeLongWordRep = (canStartTrailingScheme: boolean): string =>
+		seg.endsWith("_")
+			? "1".repeat(OBS_MAX_CODE_LEN) + "_"
+			: (canStartTrailingScheme ? "a" : "1").repeat(OBS_MAX_CODE_LEN + 1);
+	const schemeSlice = np.state === "host"
+		? seg.slice(netpathStart + 2)
+		: seg.slice(netpathStart);
+	const buildPreAt = (
+		preEnd: number,
+		withAt: boolean,
+		preCodeOverride?: string,
+		preBoundary?: { codeSurvives: boolean; canStartTrailingScheme: boolean },
+	): string => {
+		const preCode = preBoundary ? preCodeOverride : extractPreCode(preEnd);
+		if (withAt) {
+			if (np.hasFallbackHost) {
+				if (np.sawUserinfoOnly) {
+					return "a.a+" + (preCode ? preCode + "+" : "") + "@";
+				}
+				return "a.a@";
+			}
+			if (np.sawUserinfoOnly) {
+				if (startsWithBareClose && preCode) return preCode + "-+@";
+				if (preCode) return "a+" + preCode + "+@";
+				return "+@";
+			}
+			if (startsWithBareClose && preCode) return preCode + "-@";
+			if (preCode) return "a-" + preCode + "@";
+			return "a@";
+		}
+		const { codeSurvives, canStartTrailingScheme } = preBoundary ??
+			analyzeSchemeBoundary(schemeSlice, preCode);
+		const tailHead = canStartTrailingScheme ? "a" : "1";
+		if (np.hasFallbackHost) {
+			if (np.sawUserinfoOnly) {
+				return preCode
+					? "a.a+~" + preCode + (codeSurvives ? "~" : "+") + tailHead
+					: "a.a+~" + tailHead;
+			}
+			return "a.a";
+		}
+		if (np.sawUserinfoOnly) {
+			if (startsWithBareClose && preCode) {
+				return preCode + "-+" + (codeSurvives ? "~" : "") + tailHead;
+			}
+			if (preCode) {
+				return "a+" + preCode + "+" + (codeSurvives ? "~" : "") + tailHead;
+			}
+			return "+~" + tailHead;
+		}
+		if (startsWithBareClose && preCode) {
+			return preCode + "-" + (codeSurvives ? "~" : "") + tailHead;
+		}
+		if (preCode) {
+			return "a-" + preCode + (codeSurvives ? "~" : "-") + tailHead;
+		}
+		return tailHead;
+	};
+	const buildSectionTail = (sectionStart: number): string => {
+		if (!hasLongTailWord) {
+			const code = OBS_RESTRICTION_CODE.exec(seg.slice(sectionStart))?.[1];
+			const { codeSurvives, canStartTrailingScheme } = analyzeSchemeBoundary(
+				seg.slice(sectionStart),
+				code,
+			);
+			const tailHead = canStartTrailingScheme ? "a" : "1";
+			return (code ? "a-" + code + (codeSurvives ? "~" : "-") : "") +
+				tailHead +
+				lastChar;
+		}
+		if (tailWordStart <= sectionStart) {
+			const { canStartTrailingScheme } = analyzeSchemeBoundary(
+				seg.slice(sectionStart),
+				undefined,
+			);
+			return makeLongWordRep(canStartTrailingScheme);
+		}
+		const code = OBS_RESTRICTION_CODE.exec(
+			seg.slice(sectionStart, tailWordStart),
+		)?.[1];
+		const sep = prevCodePointAt(tailWordStart, sectionStart);
+		const { codeSurvives, canStartTrailingScheme } = analyzeSchemeBoundary(
+			seg.slice(sectionStart),
+			code,
+		);
+		const tailHead = canStartTrailingScheme ? "a" : "1";
+		const tailSep = codeSurvives ? "~" : "-";
+		return (code ? "a-" + code + tailSep : "") +
+			tailHead +
+			sep +
+			makeLongWordRep(canStartTrailingScheme);
+	};
+	if (np.state === "after_at") {
+		return prefix + "//" + buildPreAt(np.atIndex, true);
+	}
+	if (np.state === "host" || np.state === "userinfo") {
+		if (!hasLongTailWord) {
+			return prefix + "//" + buildPreAt(seg.length, false) + lastChar;
+		}
+		if (tailWordStart <= netpathStart + 2) {
+			const { canStartTrailingScheme } = analyzeSchemeBoundary(
+				schemeSlice,
+				undefined,
+			);
+			return prefix + "//" + makeLongWordRep(canStartTrailingScheme);
+		}
+		const preCode = extractPreCode(tailWordStart);
+		const boundary = analyzeSchemeBoundary(schemeSlice, preCode);
+		const pre = buildPreAt(tailWordStart, false, preCode, boundary);
+		const sep = prevCodePointAt(tailWordStart, netpathStart + 2);
+		const needSep = sep.length === 1 && pre.endsWith(sep) ? "" : sep;
+		return prefix + "//" + pre + needSep +
+			makeLongWordRep(boundary.canStartTrailingScheme);
+	}
+	if (np.state === "post_at_host") {
+		return (
+			prefix +
+			"//" +
+			buildPreAt(np.atIndex, true) +
+			buildSectionTail(np.atIndex + 1)
+		);
+	}
+	const preBracket = np.atIndex !== -1 ? buildPreAt(np.atIndex, true) : "";
+	const zoneStart = seg.indexOf("%", np.bracketIndex + 1) + 1;
+	return prefix + "//" + preBracket + "[::%" + buildSectionTail(zoneStart);
+}
+
+function isAssignmentKeyCp(cp: number): boolean {
+	return (
+		isWordCode(cp) ||
+		cp === 0x24 || // $
+		cp === 0x2d || // -
+		cp === 0x2e || // .
+		(cp >= 0x80 && OBS_IRI_HOST_CHAR.test(String.fromCodePoint(cp)))
+	);
+}
+
+function isAssignmentAt(seg: string, start: number): boolean {
+	if (start >= seg.length) return false;
+	const firstCp = seg.codePointAt(start) ?? 0;
+	if (firstCp === 0x2d || firstCp === 0x2e || !isAssignmentKeyCp(firstCp)) {
+		return false;
+	}
+	let i = start + (firstCp > 0xffff ? 2 : 1);
+	while (i < seg.length) {
+		const cp = seg.codePointAt(i) ?? 0;
+		if (!isAssignmentKeyCp(cp)) break;
+		i += cp > 0xffff ? 2 : 1;
+	}
+	return i < seg.length && (seg[i] === "=" || seg[i] === ":");
+}
+
+type HtmlAttrCloseDecision =
+	| "close"
+	| "tentative_name"
+	| "tentative_head"
+	| "tentative_val"
+	| "reject";
+
+type BareTokenCloseDecision = "close" | "tentative" | "reject";
+
+type TentativeSqKind =
+	| "none"
+	| "quote_end"
+	| "bare_word"
+	| "bare_assign_key"
+	| "bare_tail"
+	| "html_name"
+	| "html_val"
+	| "netpath"
+	| "netpath_userinfo"
+	| "netpath_after_at"
+	| "netpath_post_at_host"
+	| "netpath_ipv6_addr"
+	| "netpath_ipv6_zone"
+	| "netpath_host_at";
+
+function classifyUnquotedHtmlAttrValueToEnd(
+	seg: string,
+	start: number,
+	finalCheck: boolean,
+): HtmlAttrCloseDecision {
+	if (start >= seg.length) return "tentative_head";
+	if (seg[start] === "/") return "reject";
+	for (let i = start; i < seg.length; i++) {
+		const ch = seg[i];
+		if (ch === "'" || ch === "=" || ch === "`") {
+			return "reject";
+		}
+		if (ch === "/" && i !== seg.length - 1) {
+			return "reject";
+		}
+	}
+	return finalCheck ? "close" : "tentative_val";
+}
+
+function classifyHtmlAttrAt(
+	seg: string,
+	start: number,
+	finalCheck: boolean,
+): HtmlAttrCloseDecision {
+	if (start >= seg.length) return "tentative_head";
+	if (!isAttrFirstCode(seg.charCodeAt(start))) {
+		return "reject";
+	}
+	let i = start + 1;
+	while (i < seg.length && isHtmlAttrRestCode(seg.charCodeAt(i))) i++;
+	if (i >= seg.length) return "tentative_name";
+	if (seg[i] !== "=") return "reject";
+	const valStart = i + 1;
+	if (valStart >= seg.length) return "tentative_head";
+	if (seg[valStart] === "'") return "close";
+	return classifyUnquotedHtmlAttrValueToEnd(seg, valStart, finalCheck);
+}
+
+function classifyBareTokenClosingHere(
+	seg: string,
+	start: number,
+	finalCheck: boolean,
+	allowTrailingSlash = false,
+): BareTokenCloseDecision {
+	let i = start;
+	while (i < seg.length) {
+		const ch = seg[i];
+		if (
+			ch === "!" ||
+			ch === "." ||
+			ch === "?" ||
+			ch === "#" ||
+			ch === "/" ||
+			ch === "-"
+		) {
+			if (
+				i > start &&
+				i - start <= OBS_MAX_CODE_LEN &&
+				isAllowlistedCode(seg.slice(start, i))
+			) {
+				return "close";
+			}
+			if (ch === "/") {
+				if (i + 1 === seg.length) {
+					if (i === start) return "tentative";
+					if (allowTrailingSlash) {
+						return finalCheck ? "close" : "tentative";
+					}
+				}
+				return "reject";
+			}
+		} else if (ch === "'" || ch === "=") {
+			return "reject";
+		} else if (
+			ch === "," ||
+			ch === ";" ||
+			ch === "}" ||
+			ch === "]" ||
+			ch === ")" ||
+			ch === "|"
+		) {
+			return i > start ? "close" : "reject";
+		}
+		i++;
+	}
+	return finalCheck && i > start ? "close" : "tentative";
+}
+
+function classifyTentativeBareKind(
+	seg: string,
+	start: number,
+): TentativeSqKind {
+	if (start >= seg.length) return "quote_end";
+	if (seg[start] === "/" && start + 1 === seg.length) return "quote_end";
+	let allWord = seg.length - start <= OBS_MAX_CODE_LEN;
+	let allAssignKey = true;
+	let i = start;
+	while (i < seg.length) {
+		const cp = seg.codePointAt(i) ?? 0;
+		if (cp > 0xffff || !isWordCode(cp)) {
+			allWord = false;
+		}
+		if (
+			!isAssignmentKeyCp(cp) ||
+			(i === start && (cp === 0x2d || cp === 0x2e))
+		) {
+			allAssignKey = false;
+			break;
+		}
+		i += cp > 0xffff ? 2 : 1;
+	}
+	if (allWord) return "bare_word";
+	return allAssignKey ? "bare_assign_key" : "bare_tail";
+}
+
+function isTentativeSqWake(
+	kind: TentativeSqKind,
+	ch: string,
+	cp: number,
+): boolean {
+	switch (kind) {
+		case "none":
+			return false;
+		case "netpath":
+		case "netpath_post_at_host":
+			return !isNetpathHostLabelCp(cp);
+		case "netpath_userinfo":
+			return !isNetpathUserinfoCp(cp);
+		case "netpath_after_at":
+			return true;
+		case "netpath_ipv6_addr":
+			return !isPendingNetpathStayCp("ipv6_addr", ch, cp);
+		case "netpath_ipv6_zone":
+			return !isPendingNetpathStayCp("ipv6_zone", ch, cp);
+		case "netpath_host_at":
+			return !isNetpathHostLabelCp(cp) && cp !== 0x40;
+		case "html_name":
+			return cp > 0xffff || !isHtmlAttrRestCode(cp);
+		case "quote_end":
+		case "bare_word":
+			return true;
+		case "bare_assign_key":
+			return (
+				ch === "," ||
+				ch === ";" ||
+				ch === "}" ||
+				ch === "]" ||
+				ch === ")" ||
+				ch === "|" ||
+				ch === "'" ||
+				ch === "/" ||
+				ch === "=" ||
+				ch === ":"
+			);
+		case "bare_tail":
+			return (
+				ch === "," ||
+				ch === ";" ||
+				ch === "}" ||
+				ch === "]" ||
+				ch === ")" ||
+				ch === "|" ||
+				ch === "'" ||
+				ch === "/" ||
+				ch === "="
+			);
+		case "html_val":
+			return ch === "'" || ch === "=" || ch === "`" || ch === "/";
+	}
+}
+
+type SingleQuotedUrlEnd = {
+	closed: boolean;
+	permanentClose: boolean;
+	end: number;
+	firstKeep: number;
+	tentativeKind: TentativeSqKind;
+	compactKeep: string | undefined;
+};
+
+function findSingleQuotedUrlEnd(
+	seg: string,
+	searchFrom: number,
+	finalCheck: boolean,
+): SingleQuotedUrlEnd {
+	let firstKeep = -1;
+	let tentativeKind: TentativeSqKind = "none";
+	let compactKeep: string | undefined = undefined;
+	let q = seg.indexOf("'", searchFrom);
+	while (q !== -1) {
+		if (q + 1 === seg.length) {
+			return finalCheck
+				? {
+					closed: true,
+					permanentClose: false,
+					end: q + 1,
+					firstKeep: seg.length,
+					tentativeKind: "none",
+					compactKeep: undefined,
+				}
+				: {
+					closed: true,
+					permanentClose: false,
+					end: q + 1,
+					firstKeep: firstKeep === -1 ? q : firstKeep,
+					tentativeKind: "quote_end",
+					compactKeep: undefined,
+				};
+		}
+		const next = seg[q + 1];
+		if (
+			next === ")" ||
+			next === "}" ||
+			next === "]" ||
+			next === ":" ||
+			next === "|"
+		) {
+			return {
+				closed: true,
+				permanentClose: true,
+				end: q + 1,
+				firstKeep: seg.length,
+				tentativeKind: "none",
+				compactKeep: undefined,
+			};
+		}
+		if (next === "," || next === ";") {
+			const k = q + 2;
+			if (k >= seg.length) {
+				return finalCheck
+					? {
+						closed: true,
+						permanentClose: false,
+						end: q + 1,
+						firstKeep: seg.length,
+						tentativeKind: "none",
+						compactKeep: undefined,
+					}
+					: {
+						closed: true,
+						permanentClose: false,
+						end: q + 1,
+						firstKeep: firstKeep === -1 ? q : firstKeep,
+						tentativeKind: "quote_end",
+						compactKeep: undefined,
+					};
+			}
+			if (
+				seg[k] === "'" ||
+				seg[k] === "{" ||
+				seg[k] === "[" ||
+				matchSchemePrefix(seg, k) !== -1 ||
+				isAssignmentAt(seg, k)
+			) {
+				return {
+					closed: true,
+					permanentClose: true,
+					end: q + 1,
+					firstKeep: seg.length,
+					tentativeKind: "none",
+					compactKeep: undefined,
+				};
+			}
+			if (seg[k] === "/" && seg[k + 1] === "/") {
+				const np = matchNetpathHost(seg, k, finalCheck);
+				if (np.kind === "url_full" || np.kind === "url_host") {
+					return {
+						closed: true,
+						permanentClose: true,
+						end: q + 1,
+						firstKeep: seg.length,
+						tentativeKind: "none",
+						compactKeep: undefined,
+					};
+				}
+				if (np.kind === "pending") {
+					if (finalCheck) {
+						return {
+							closed: true,
+							permanentClose: false,
+							end: q + 1,
+							firstKeep: seg.length,
+							tentativeKind: "none",
+							compactKeep: undefined,
+						};
+					}
+					if (firstKeep === -1) firstKeep = q;
+					tentativeKind = np.state === "userinfo"
+						? "netpath_userinfo"
+						: np.state === "after_at"
+						? "netpath_after_at"
+						: np.state === "post_at_host"
+						? "netpath_post_at_host"
+						: np.state === "ipv6_addr"
+						? "netpath_ipv6_addr"
+						: np.state === "ipv6_zone"
+						? "netpath_ipv6_zone"
+						: "netpath";
+					compactKeep = firstKeep === q
+						? compactPendingNetpath(seg, k, np, seg[q] + seg[q + 1])
+						: undefined;
+					q = seg.indexOf("'", q + 1);
+					continue;
+				}
+				let hostEnd = k + 2;
+				while (hostEnd < seg.length) {
+					const cp = seg.codePointAt(hostEnd) ?? 0;
+					if (!isNetpathHostLabelCp(cp) && cp !== 0x40) break;
+					hostEnd += cp > 0xffff ? 2 : 1;
+				}
+				if (hostEnd > k + 2) {
+					if (hostEnd === seg.length) {
+						if (!finalCheck) {
+							if (firstKeep === -1) firstKeep = q;
+							tentativeKind = "netpath_host_at";
+							compactKeep = undefined;
+							q = seg.indexOf("'", q + 1);
+							continue;
+						}
+					} else if (seg[hostEnd] === "'" || seg[hostEnd] === "=") {
+						q = seg.indexOf("'", q + 1);
+						continue;
+					}
+				}
+				const afterSlashes = classifyBareTokenClosingHere(
+					seg,
+					k + 2,
+					finalCheck,
+				);
+				if (afterSlashes === "close") {
+					return {
+						closed: true,
+						permanentClose: !finalCheck,
+						end: q + 1,
+						firstKeep: seg.length,
+						tentativeKind: "none",
+						compactKeep: undefined,
+					};
+				}
+				if (afterSlashes === "tentative") {
+					if (firstKeep === -1) firstKeep = q;
+					tentativeKind = classifyTentativeBareKind(seg, k + 2);
+					compactKeep = undefined;
+				}
+				q = seg.indexOf("'", q + 1);
+				continue;
+			}
+			const bare = classifyBareTokenClosingHere(seg, k, finalCheck, true);
+			if (bare === "close") {
+				return {
+					closed: true,
+					permanentClose: !finalCheck,
+					end: q + 1,
+					firstKeep: seg.length,
+					tentativeKind: "none",
+					compactKeep: undefined,
+				};
+			}
+			if (bare === "tentative") {
+				if (firstKeep === -1) firstKeep = q;
+				tentativeKind = classifyTentativeBareKind(seg, k);
+				compactKeep = undefined;
+			}
+		} else {
+			const html = classifyHtmlAttrAt(seg, q + 1, finalCheck);
+			if (html === "close") {
+				return {
+					closed: true,
+					permanentClose: !finalCheck,
+					end: q + 1,
+					firstKeep: seg.length,
+					tentativeKind: "none",
+					compactKeep: undefined,
+				};
+			}
+			if (html === "tentative_name") {
+				if (firstKeep === -1) firstKeep = q;
+				tentativeKind = "html_name";
+				compactKeep = undefined;
+			} else if (html === "tentative_head") {
+				if (firstKeep === -1) firstKeep = q;
+				tentativeKind = "quote_end";
+				compactKeep = undefined;
+			} else if (html === "tentative_val") {
+				if (firstKeep === -1) firstKeep = q;
+				tentativeKind = "html_val";
+				compactKeep = undefined;
+			}
+		}
+		q = seg.indexOf("'", q + 1);
+	}
+	return {
+		closed: false,
+		permanentClose: false,
+		end: seg.length,
+		firstKeep: firstKeep === -1 ? seg.length : firstKeep,
+		tentativeKind,
+		compactKeep,
+	};
+}
+
+function isUnquotedNetpathOpener(prev: string): boolean {
+	return (
+		prev === "(" ||
+		prev === ")" ||
+		prev === "[" ||
+		prev === "]" ||
+		prev === "{" ||
+		prev === "}" ||
+		prev === "=" ||
+		prev === "," ||
+		prev === ";" ||
+		prev === "|" ||
+		prev === "!" ||
+		prev === "&" ||
+		prev === "?" ||
+		prev === "#" ||
+		prev === "~" ||
+		prev === "*" ||
+		prev === "+"
+	);
+}
+
+type ScrubResult = {
+	scrubbed: string;
+	unquotedUrlToEnd: boolean;
+	endsInUnquotedUrlHost: UnquotedUrlHostKind;
+	openSqKeepFrom: number;
+	openSqTentativeKind: TentativeSqKind;
+	openSqCompactKeep: string | undefined;
+	pendingNetpath: PendingNetpathKind;
+	compactPendingSeg: string | undefined;
+	pendingSchemeState: "none" | "colon" | "colon_slash";
+	trimmedPlainTail: string | undefined;
+};
+
+function scrubPlainUrls(
+	seg: string,
+	finalCheck: boolean,
+	scrubPendingScheme = !finalCheck,
+	closedSqBeforeSeg = false,
+): ScrubResult {
+	let out = "";
+	let lastCut = 0;
+	let safeTrimCut = 0;
+	let i = 0;
+	while (i < seg.length) {
+		const ch = seg[i];
+		if (ch === "'") {
+			const schemeBody = matchSchemePrefix(seg, i + 1);
+			if (schemeBody !== -1) {
+				if (schemeBody === seg.length) {
+					if (!finalCheck) {
+						out += seg.slice(lastCut, i) + " ";
+						return {
+							scrubbed: out,
+							unquotedUrlToEnd: false,
+							endsInUnquotedUrlHost: "none",
+							openSqKeepFrom: -1,
+							openSqTentativeKind: "none",
+							openSqCompactKeep: undefined,
+							pendingNetpath: "none",
+							compactPendingSeg: undefined,
+							pendingSchemeState: "none",
+							trimmedPlainTail: !finalCheck && safeTrimCut > 0
+								? seg.slice(safeTrimCut)
+								: undefined,
+						};
+					}
+					i++;
+					continue;
+				}
+				if (seg[schemeBody] !== "'") {
+					const sq = findSingleQuotedUrlEnd(
+						seg,
+						schemeBody,
+						finalCheck,
+					);
+					out += seg.slice(lastCut, i) + " ";
+					if (
+						!sq.closed ||
+						(!finalCheck && !sq.permanentClose && sq.end === seg.length)
+					) {
+						return {
+							scrubbed: out,
+							unquotedUrlToEnd: false,
+							endsInUnquotedUrlHost: "none",
+							openSqKeepFrom: sq.firstKeep,
+							openSqTentativeKind: sq.tentativeKind,
+							openSqCompactKeep: sq.compactKeep,
+							pendingNetpath: "none",
+							compactPendingSeg: undefined,
+							pendingSchemeState: "none",
+							trimmedPlainTail: undefined,
+						};
+					}
+					if (sq.permanentClose) safeTrimCut = sq.end;
+					lastCut = sq.end;
+					i = sq.end;
+					continue;
+				}
+			}
+			if (scrubPendingScheme && matchPendingSchemeAtEnd(seg, i + 1)) {
+				out += seg.slice(lastCut, i) + " ";
+				return {
+					scrubbed: out,
+					unquotedUrlToEnd: false,
+					endsInUnquotedUrlHost: "none",
+					openSqKeepFrom: -1,
+					openSqTentativeKind: "none",
+					openSqCompactKeep: undefined,
+					pendingNetpath: "none",
+					compactPendingSeg: undefined,
+					pendingSchemeState: seg[seg.length - 1] === "/"
+						? "colon_slash"
+						: "colon",
+					trimmedPlainTail: !finalCheck && safeTrimCut > 0
+						? seg.slice(safeTrimCut)
+						: undefined,
+				};
+			}
+			const np = matchNetpathHost(seg, i + 1, finalCheck);
+			if (np.kind === "url_full" || np.kind === "url_host") {
+				const searchFrom = np.kind === "url_full" ? np.bodyStart : np.end;
+				const sq = findSingleQuotedUrlEnd(
+					seg,
+					searchFrom,
+					finalCheck,
+				);
+				out += seg.slice(lastCut, i) + " ";
+				if (
+					!sq.closed ||
+					(!finalCheck && !sq.permanentClose && sq.end === seg.length)
+				) {
+					return {
+						scrubbed: out,
+						unquotedUrlToEnd: false,
+						endsInUnquotedUrlHost: "none",
+						openSqKeepFrom: sq.firstKeep,
+						openSqTentativeKind: sq.tentativeKind,
+						openSqCompactKeep: sq.compactKeep,
+						pendingNetpath: "none",
+						compactPendingSeg: undefined,
+						pendingSchemeState: "none",
+						trimmedPlainTail: undefined,
+					};
+				}
+				if (sq.permanentClose) safeTrimCut = sq.end;
+				lastCut = sq.end;
+				i = sq.end;
+				continue;
+			}
+			if (np.kind === "pending" && !finalCheck) {
+				out += seg.slice(lastCut, i) + " ";
+				return {
+					scrubbed: out,
+					unquotedUrlToEnd: false,
+					endsInUnquotedUrlHost: "none",
+					openSqKeepFrom: -1,
+					openSqTentativeKind: "none",
+					openSqCompactKeep: undefined,
+					pendingNetpath: np.state,
+					compactPendingSeg: compactPendingNetpath(
+						seg,
+						i + 1,
+						np,
+						"'",
+					) ?? (i > 0 ? seg.slice(i) : undefined),
+					pendingSchemeState: "none",
+					trimmedPlainTail: undefined,
+				};
+			}
+			i++;
+			continue;
+		}
+		if (isAlphaCode(seg.charCodeAt(i))) {
+			const schemeBody = matchSchemePrefix(seg, i);
+			if (schemeBody !== -1) {
+				out += seg.slice(lastCut, i) + " ";
+				return {
+					scrubbed: out,
+					unquotedUrlToEnd: true,
+					endsInUnquotedUrlHost: "none",
+					openSqKeepFrom: -1,
+					openSqTentativeKind: "none",
+					openSqCompactKeep: undefined,
+					pendingNetpath: "none",
+					compactPendingSeg: undefined,
+					pendingSchemeState: "none",
+					trimmedPlainTail: undefined,
+				};
+			}
+			if (scrubPendingScheme && matchPendingSchemeAtEnd(seg, i)) {
+				out += seg.slice(lastCut, i) + " ";
+				return {
+					scrubbed: out,
+					unquotedUrlToEnd: false,
+					endsInUnquotedUrlHost: "none",
+					openSqKeepFrom: -1,
+					openSqTentativeKind: "none",
+					openSqCompactKeep: undefined,
+					pendingNetpath: "none",
+					compactPendingSeg: undefined,
+					pendingSchemeState: seg[seg.length - 1] === "/"
+						? "colon_slash"
+						: "colon",
+					trimmedPlainTail: !finalCheck && safeTrimCut > 0
+						? seg.slice(safeTrimCut)
+						: undefined,
+				};
+			}
+		}
+		if (
+			ch === "/" &&
+			seg[i + 1] === "/" &&
+			((i === 0 && !closedSqBeforeSeg) ||
+				(i > 0 && isUnquotedNetpathOpener(seg[i - 1])))
+		) {
+			const np = matchNetpathHost(seg, i, finalCheck);
+			if (np.kind === "url_full") {
+				out += seg.slice(lastCut, i) + " ";
+				return {
+					scrubbed: out,
+					unquotedUrlToEnd: true,
+					endsInUnquotedUrlHost: "none",
+					openSqKeepFrom: -1,
+					openSqTentativeKind: "none",
+					openSqCompactKeep: undefined,
+					pendingNetpath: "none",
+					compactPendingSeg: undefined,
+					pendingSchemeState: "none",
+					trimmedPlainTail: undefined,
+				};
+			}
+			if (np.kind === "url_host") {
+				out += seg.slice(lastCut, i) + " ";
+				if (!finalCheck && np.end === seg.length) {
+					return {
+						scrubbed: out,
+						unquotedUrlToEnd: false,
+						endsInUnquotedUrlHost: np.allowAt ? "pre_at" : "post_at",
+						openSqKeepFrom: -1,
+						openSqTentativeKind: "none",
+						openSqCompactKeep: undefined,
+						pendingNetpath: "none",
+						compactPendingSeg: undefined,
+						pendingSchemeState: "none",
+						trimmedPlainTail: undefined,
+					};
+				}
+				safeTrimCut = np.end;
+				lastCut = np.end;
+				i = np.end;
+				continue;
+			}
+			if (np.kind === "pending" && !finalCheck) {
+				out += seg.slice(lastCut, i) + " ";
+				return {
+					scrubbed: out,
+					unquotedUrlToEnd: false,
+					endsInUnquotedUrlHost: "none",
+					openSqKeepFrom: -1,
+					openSqTentativeKind: "none",
+					openSqCompactKeep: undefined,
+					pendingNetpath: np.state,
+					compactPendingSeg: compactPendingNetpath(
+						seg,
+						i,
+						np,
+						"",
+					) ?? (i > 0 ? seg.slice(i) : undefined),
+					pendingSchemeState: "none",
+					trimmedPlainTail: undefined,
+				};
+			}
+		}
+		const cp = seg.codePointAt(i) ?? 0;
+		i += cp > 0xffff ? 2 : 1;
+	}
+	return {
+		scrubbed: lastCut === 0 ? seg : out + seg.slice(lastCut),
+		unquotedUrlToEnd: false,
+		endsInUnquotedUrlHost: "none",
+		openSqKeepFrom: -1,
+		openSqTentativeKind: "none",
+		openSqCompactKeep: undefined,
+		pendingNetpath: "none",
+		compactPendingSeg: undefined,
+		pendingSchemeState: "none",
+		trimmedPlainTail: !finalCheck && safeTrimCut > 0
+			? seg.slice(safeTrimCut)
+			: undefined,
+	};
 }
 
 function isWordCode(code: number): boolean {
@@ -129,23 +1422,48 @@ class RestrictionCodeScanner {
 	#committedJson = false;
 	#rawRootChunks: string[] = [];
 
-	// Incremental plain-text scanner state (bounded to current whitespace/quote segment)
-	#plainSegment = "";
+	// Segment-based plain-text scanner state
+	#plainParts: string[] = [];
+	#plainLen = 0;
+	#plainPrevSlash = false;
 	#plainWord = "";
 	#plainWordTooLong = false;
+	#segHasDoubleSlash = false;
+	#segDoubleSlashScanWork = 0;
+	#plainQuoteCount = 0;
+	#suspendedSqQuoteCount = -1;
+	#inOpenSq = false;
+	#plainClosedSqBeforeBuf = false;
+	#segPendingNetpath: PendingNetpathKind = "none";
+	#tentativeSqKind: TentativeSqKind = "none";
 	#plainInsideUnquotedUrl = false;
+	#unquotedUrlHost: UnquotedUrlHostKind = "none";
+	#pendingColonState: "none" | "colon" | "colon_slash" = "none";
+	#plainPendingBackslash = false;
+	#colonWord: string | undefined;
+	#colonStage: "colon" | "colon_slash" = "colon";
+	#colonPendingNetpath = false;
+	#backslashWord: string | undefined;
 
 	get code(): string | undefined {
 		return this.#foundCode;
 	}
 
+	get done(): boolean {
+		return this.#foundCode !== undefined || this.#mode === "malformed_json";
+	}
+
+	#getPlainSeg(): string {
+		if (this.#plainParts.length === 0) return "";
+		if (this.#plainParts.length === 1) return this.#plainParts[0];
+		const joined = this.#plainParts.join("");
+		this.#plainParts = [joined];
+		return joined;
+	}
+
 	feed(chunk: string): void {
 		let offset = 0;
-		while (
-			offset < chunk.length &&
-			!this.#foundCode &&
-			this.#mode !== "malformed_json"
-		) {
+		while (offset < chunk.length && !this.done) {
 			if (this.#mode === "plain") {
 				this.#feedPlain(offset === 0 ? chunk : chunk.slice(offset));
 				return;
@@ -160,26 +1478,262 @@ class RestrictionCodeScanner {
 		}
 	}
 
-	needsEofProbe(): boolean {
+	#scrubCurrentForColonLookahead(finalPending = false): string {
+		if (this.#inOpenSq) {
+			const tail = this.#getPlainSeg();
+			const sq = findSingleQuotedUrlEnd(tail, 0, finalPending);
+			if (
+				!sq.closed ||
+				(!sq.permanentClose && !finalPending && sq.end === tail.length)
+			) {
+				return "";
+			}
+			return scrubPlainUrls(tail.slice(sq.end), finalPending, false, true)
+				.scrubbed;
+		}
+		return scrubPlainUrls(
+			this.#getPlainSeg(),
+			finalPending,
+			false,
+			this.#plainClosedSqBeforeBuf,
+		).scrubbed;
+	}
+
+	prepareColonLookahead(): boolean {
 		if (
 			this.#mode !== "plain" ||
-			this.#foundCode ||
-			this.#plainSegment.length === 0 ||
+			this.done ||
 			this.#plainInsideUnquotedUrl ||
-			this.#plainWordTooLong ||
-			!isAllowlistedCode(this.#plainWord)
+			this.#unquotedUrlHost !== "none" ||
+			(this.#plainLen === 0 && !this.#plainPendingBackslash)
 		) {
 			return false;
 		}
-		return this.#scanPlainSegment(this.#plainSegment, true) !== undefined;
+		const already = this.#scanCurrentPlainSegment(false);
+		if (already) {
+			this.#foundCode = already;
+			return false;
+		}
+		if (this.#plainLen === 0) return false;
+		const scrubbed = this.#scrubCurrentForColonLookahead();
+		const schemeMatch = /(?:^|[^a-z0-9+.-])([a-z][a-z0-9+.-]*):(\/)?$/i.exec(
+			scrubbed,
+		);
+		if (schemeMatch) {
+			const codeMatch = OBS_RESTRICTION_CODE.exec(scrubbed);
+			if (!codeMatch) return false;
+			this.#colonWord = codeMatch[1];
+			this.#colonStage = schemeMatch[2] ? "colon_slash" : "colon";
+			this.#colonPendingNetpath = false;
+			return true;
+		}
+		const seg = this.#getPlainSeg();
+		const endsWithColon = seg.endsWith(":");
+		const endsWithColonSlash = !endsWithColon && seg.endsWith(":/");
+		const isPendingColonCarrier =
+			(this.#segPendingNetpath === "userinfo" && endsWithColon) ||
+			(this.#inOpenSq &&
+				(this.#tentativeSqKind === "netpath_userinfo" ||
+					this.#tentativeSqKind === "html_val" ||
+					this.#tentativeSqKind === "bare_tail") &&
+				(endsWithColon || endsWithColonSlash));
+		if (!isPendingColonCarrier) {
+			return false;
+		}
+		const pendingCode = OBS_RESTRICTION_CODE.exec(
+			this.#scrubCurrentForColonLookahead(true),
+		)?.[1];
+		if (!pendingCode) return false;
+		this.#colonWord = pendingCode;
+		this.#colonStage = endsWithColonSlash ? "colon_slash" : "colon";
+		this.#colonPendingNetpath = true;
+		return true;
+	}
+
+	needsColonLookahead(): boolean {
+		return (
+			this.#mode === "plain" &&
+			!this.done &&
+			this.#colonWord !== undefined
+		);
+	}
+
+	disambiguateColonBytes(bytes: Uint8Array, decoder: TextDecoder): number {
+		let consumed = 0;
+		if (this.#colonPendingNetpath) {
+			for (let i = 0; i < bytes.length && this.needsColonLookahead(); i++) {
+				consumed = i + 1;
+				if (this.#plainPendingBackslash && bytes[i] >= 0x80) {
+					this.#plainPendingBackslash = false;
+					this.#appendPlainChar("\\");
+					if (this.done) {
+						this.#colonWord = undefined;
+						this.#colonPendingNetpath = false;
+						return consumed;
+					}
+				}
+				if (
+					this.#colonStage === "colon_slash" &&
+					!this.#plainPendingBackslash &&
+					!this.#inOpenSq &&
+					bytes[i] >= 0x80
+				) {
+					this.#feedPlain("!");
+					this.#colonWord = undefined;
+					this.#colonPendingNetpath = false;
+					return consumed;
+				}
+				const decoded = decoder.decode(
+					bytes.subarray(i, i + 1),
+					{ stream: true },
+				);
+				if (decoded.length === 0) continue;
+				let lastCh = "";
+				let lastWasBackslash = false;
+				for (const cpCh of decoded) {
+					lastWasBackslash = this.#plainPendingBackslash;
+					lastCh = cpCh;
+					this.#feedPlain(cpCh);
+					if (this.done) {
+						this.#colonWord = undefined;
+						this.#colonPendingNetpath = false;
+						return consumed;
+					}
+				}
+				if (lastCh === "\\" && !lastWasBackslash) {
+					continue;
+				}
+				if (lastCh === "/") {
+					if (this.#colonStage === "colon") {
+						this.#colonStage = "colon_slash";
+						continue;
+					}
+					this.#colonWord = undefined;
+					this.#colonPendingNetpath = false;
+					return consumed;
+				}
+				this.#colonWord = undefined;
+				this.#colonPendingNetpath = false;
+				return consumed;
+			}
+			return consumed;
+		}
+		for (let i = 0; i < bytes.length && this.needsColonLookahead(); i++) {
+			consumed = i + 1;
+			const b = bytes[i];
+			if (this.#plainPendingBackslash) {
+				this.#plainPendingBackslash = false;
+				if (b === 0x2f) {
+					if (this.#colonStage === "colon") {
+						this.#colonStage = "colon_slash";
+						continue;
+					}
+					this.#resetPlainSegment();
+					return consumed;
+				}
+				this.#foundCode = this.#colonWord;
+				this.#colonWord = undefined;
+				return consumed;
+			}
+			if (b === 0x5c) {
+				this.#plainPendingBackslash = true;
+				continue;
+			}
+			if (b === 0x2f) {
+				if (this.#colonStage === "colon") {
+					this.#colonStage = "colon_slash";
+					continue;
+				}
+				this.#resetPlainSegment();
+				return consumed;
+			}
+			this.#foundCode = this.#colonWord;
+			this.#colonWord = undefined;
+			return consumed;
+		}
+		return consumed;
+	}
+
+	prepareBackslashLookahead(): boolean {
+		if (
+			this.#mode !== "plain" ||
+			this.done ||
+			this.#plainInsideUnquotedUrl ||
+			this.#unquotedUrlHost !== "none" ||
+			!this.#plainPendingBackslash ||
+			this.#colonWord !== undefined
+		) {
+			return false;
+		}
+		const seg = this.#getPlainSeg();
+		const asBackslash = this.#scanPlainTextWithState(
+			seg + "\\",
+			false,
+			false,
+		);
+		if (!asBackslash) return false;
+		const asSlash = this.#scanPlainTextWithState(seg + "/", false, false);
+		if (asSlash === asBackslash) {
+			this.#foundCode = asBackslash;
+			return false;
+		}
+		this.#backslashWord = asBackslash;
+		return true;
+	}
+
+	needsBackslashLookahead(): boolean {
+		return (
+			this.#mode === "plain" &&
+			!this.done &&
+			this.#backslashWord !== undefined
+		);
+	}
+
+	disambiguateBackslashByte(b: number): void {
+		if (!this.needsBackslashLookahead()) return;
+		if (b === 0x2f) {
+			this.#resetPlainSegment();
+			return;
+		}
+		this.#foundCode = this.#backslashWord;
+		this.#backslashWord = undefined;
+	}
+
+	needsEofProbe(): boolean {
+		if (
+			this.#mode !== "plain" ||
+			this.done ||
+			this.#plainInsideUnquotedUrl ||
+			this.#unquotedUrlHost !== "none" ||
+			(this.#plainLen === 0 && !this.#plainPendingBackslash)
+		) {
+			return false;
+		}
+		if (this.#scanCurrentPlainSegment(false) !== undefined) {
+			return false;
+		}
+		return this.#scanCurrentPlainSegment(true) !== undefined;
 	}
 
 	finish(eof: boolean): string | undefined {
 		if (this.#foundCode) return this.#foundCode;
-		if (this.#mode === "plain" && this.#plainSegment.length > 0) {
-			return this.#scanPlainSegment(this.#plainSegment, eof);
+		if (
+			this.#mode !== "plain" ||
+			this.#plainInsideUnquotedUrl ||
+			this.#unquotedUrlHost !== "none"
+		) {
+			return undefined;
 		}
-		return undefined;
+		if (this.#colonWord !== undefined && !this.#colonPendingNetpath) {
+			return eof ? this.#colonWord : undefined;
+		}
+		if (this.#backslashWord !== undefined) {
+			return eof ? this.#backslashWord : undefined;
+		}
+		if (this.#plainLen === 0 && !this.#plainPendingBackslash) {
+			return undefined;
+		}
+		return this.#scanCurrentPlainSegment(eof);
 	}
 
 	#feedStart(chunk: string, startIndex: number): number {
@@ -207,10 +1761,27 @@ class RestrictionCodeScanner {
 	}
 
 	#resetPlainSegment(): void {
-		this.#plainSegment = "";
+		this.#plainParts = [];
+		this.#plainLen = 0;
+		this.#plainPrevSlash = false;
 		this.#plainWord = "";
 		this.#plainWordTooLong = false;
+		this.#segHasDoubleSlash = false;
+		this.#segDoubleSlashScanWork = 0;
+		this.#plainQuoteCount = 0;
+		this.#suspendedSqQuoteCount = -1;
+		this.#inOpenSq = false;
+		this.#plainClosedSqBeforeBuf = false;
+		this.#segPendingNetpath = "none";
+		this.#tentativeSqKind = "none";
 		this.#plainInsideUnquotedUrl = false;
+		this.#unquotedUrlHost = "none";
+		this.#pendingColonState = "none";
+		this.#plainPendingBackslash = false;
+		this.#colonWord = undefined;
+		this.#colonStage = "colon";
+		this.#colonPendingNetpath = false;
+		this.#backslashWord = undefined;
 	}
 
 	#finishJsonValue(scalarString?: string): void {
@@ -640,88 +2211,453 @@ class RestrictionCodeScanner {
 		return null;
 	}
 
-	#feedPlain(chunk: string): void {
-		let segStart = 0;
-		for (let i = 0; i < chunk.length; i++) {
-			const ch = chunk[i];
-			const code = chunk.charCodeAt(i);
-			if (isWordCode(code)) {
-				if (!this.#plainWordTooLong) {
-					if (this.#plainWord.length < OBS_MAX_CODE_LEN) {
-						this.#plainWord += ch;
-					} else {
-						this.#plainWordTooLong = true;
-					}
-				}
-				continue;
-			}
-			if (isPlainBoundary(ch)) {
-				if (
-					!this.#plainInsideUnquotedUrl &&
-					!this.#plainWordTooLong &&
-					isAllowlistedCode(this.#plainWord)
-				) {
-					this.#plainSegment += chunk.slice(segStart, i);
-					const hit = this.#scanPlainSegment(this.#plainSegment, true);
-					if (hit) {
-						this.#foundCode = hit;
-						return;
-					}
-				}
-				this.#resetPlainSegment();
-				segStart = i + 1;
-				continue;
-			}
+	#scanPlainTextWithState(
+		text: string,
+		finalCheck: boolean,
+		recordState: boolean,
+	): string | undefined {
+		if (this.#inOpenSq) {
+			const sq = findSingleQuotedUrlEnd(text, 0, finalCheck);
 			if (
-				!this.#plainInsideUnquotedUrl &&
-				!this.#plainWordTooLong &&
-				isAllowlistedCode(this.#plainWord)
+				!sq.closed ||
+				(!finalCheck && !sq.permanentClose && sq.end === text.length)
 			) {
-				this.#plainSegment += chunk.slice(segStart, i + 1);
-				segStart = i + 1;
-				const hit = this.#scanPlainSegment(this.#plainSegment, false);
-				if (hit) {
-					this.#foundCode = hit;
+				if (
+					recordState &&
+					!finalCheck &&
+					!this.#plainPendingBackslash
+				) {
+					if (sq.compactKeep !== undefined) {
+						this.#plainParts = [sq.compactKeep];
+						this.#plainLen = sq.compactKeep.length;
+						this.#segHasDoubleSlash = sq.compactKeep.includes("//");
+					} else if (sq.firstKeep > 0) {
+						const kept = sq.firstKeep < text.length
+							? text.slice(sq.firstKeep)
+							: "";
+						this.#plainParts = kept.length > 0 ? [kept] : [];
+						this.#plainLen = kept.length;
+						this.#segHasDoubleSlash = kept.includes("//");
+					}
+					this.#tentativeSqKind = sq.tentativeKind;
+					this.#suspendedSqQuoteCount = this.#tentativeSqKind === "none"
+						? this.#plainQuoteCount
+						: -1;
+				}
+				return undefined;
+			}
+			const rest = text.slice(sq.end);
+			if (
+				recordState &&
+				sq.permanentClose &&
+				!this.#plainPendingBackslash
+			) {
+				this.#inOpenSq = false;
+				this.#plainClosedSqBeforeBuf = true;
+				this.#plainParts = rest.length > 0 ? [rest] : [];
+				this.#plainLen = rest.length;
+				this.#segHasDoubleSlash = rest.includes("//");
+				this.#tentativeSqKind = "none";
+				this.#suspendedSqQuoteCount = -1;
+			}
+			if (rest.length === 0) return undefined;
+			return this.#scanPlainSegment(rest, finalCheck, recordState, true);
+		}
+		if (text.length === 0) return undefined;
+		return this.#scanPlainSegment(
+			text,
+			finalCheck,
+			recordState,
+			this.#plainClosedSqBeforeBuf,
+		);
+	}
+
+	#scanCurrentPlainSegment(
+		finalCheck: boolean,
+		recordState = false,
+	): string | undefined {
+		if (
+			this.#plainInsideUnquotedUrl ||
+			this.#unquotedUrlHost !== "none"
+		) {
+			return undefined;
+		}
+		const seg = this.#getPlainSeg();
+		if (this.#plainPendingBackslash) {
+			if (finalCheck) {
+				return this.#scanPlainTextWithState(seg + "\\", true, false);
+			}
+			const asBackslash = this.#scanPlainTextWithState(
+				seg + "\\",
+				false,
+				false,
+			);
+			if (!asBackslash) return undefined;
+			const asSlash = this.#scanPlainTextWithState(
+				seg + "/",
+				false,
+				false,
+			);
+			return asSlash === asBackslash ? asBackslash : undefined;
+		}
+		return this.#scanPlainTextWithState(seg, finalCheck, recordState);
+	}
+
+	#tryEarlyPlainScan(): void {
+		if (
+			this.#plainInsideUnquotedUrl ||
+			this.#unquotedUrlHost !== "none"
+		) return;
+		if (
+			this.#suspendedSqQuoteCount !== -1 &&
+			this.#plainQuoteCount === this.#suspendedSqQuoteCount
+		) {
+			return;
+		}
+		this.#suspendedSqQuoteCount = -1;
+		if (this.#segHasDoubleSlash) {
+			if (this.#segDoubleSlashScanWork >= OBS_ERROR_BODY_LIMIT * 8) {
+				return;
+			}
+			this.#segDoubleSlashScanWork += this.#plainPendingBackslash
+				? this.#plainLen * 2
+				: this.#plainLen;
+		}
+		const hit = this.#scanCurrentPlainSegment(false, true);
+		if (hit) this.#foundCode = hit;
+	}
+
+	#appendPlainChar(ch: string): void {
+		if (ch === "/" && this.#plainPrevSlash) {
+			this.#segHasDoubleSlash = true;
+		}
+		if (ch === "'") {
+			this.#plainQuoteCount++;
+		}
+		this.#plainPrevSlash = ch === "/";
+		this.#plainParts.push(ch);
+		this.#plainLen += ch.length;
+		if (this.#pendingColonState === "colon") {
+			if (ch === "/") {
+				this.#pendingColonState = "colon_slash";
+			} else {
+				this.#pendingColonState = "none";
+				this.#tryEarlyPlainScan();
+				if (
+					this.#foundCode ||
+					this.#unquotedUrlHost !== "none" ||
+					this.#plainInsideUnquotedUrl
+				) {
 					return;
 				}
 			}
-			this.#plainWord = "";
-			this.#plainWordTooLong = false;
+		} else if (this.#pendingColonState === "colon_slash") {
+			this.#pendingColonState = "none";
+			this.#tryEarlyPlainScan();
+			if (
+				this.#foundCode ||
+				this.#unquotedUrlHost !== "none" ||
+				this.#plainInsideUnquotedUrl
+			) {
+				return;
+			}
 		}
-		if (segStart < chunk.length) {
-			this.#plainSegment += chunk.slice(segStart);
+		const code = ch.charCodeAt(0);
+		if (ch.length === 1 && isWordCode(code)) {
+			if (!this.#plainWordTooLong) {
+				if (this.#plainWord.length < OBS_MAX_CODE_LEN) {
+					this.#plainWord += ch;
+				} else {
+					this.#plainWordTooLong = true;
+				}
+			}
+			if (this.#segPendingNetpath === "ipv6_addr" && !isHexDigit(code)) {
+				this.#segPendingNetpath = "none";
+				this.#tryEarlyPlainScan();
+			} else if (
+				this.#inOpenSq &&
+				this.#tentativeSqKind === "netpath_ipv6_addr" &&
+				!isHexDigit(code)
+			) {
+				this.#tryEarlyPlainScan();
+			} else if (
+				this.#plainWordTooLong &&
+				this.#plainLen >= 1024 &&
+				((this.#segPendingNetpath === "host" ||
+					this.#segPendingNetpath === "userinfo" ||
+					this.#segPendingNetpath === "post_at_host" ||
+					this.#segPendingNetpath === "ipv6_zone") ||
+					(this.#inOpenSq &&
+						(this.#tentativeSqKind === "netpath" ||
+							this.#tentativeSqKind === "netpath_userinfo" ||
+							this.#tentativeSqKind === "netpath_post_at_host" ||
+							this.#tentativeSqKind === "netpath_ipv6_zone")))
+			) {
+				this.#tryEarlyPlainScan();
+			}
+			return;
+		}
+		const prevWord = !this.#plainWordTooLong ? this.#plainWord : "";
+		this.#plainWord = "";
+		this.#plainWordTooLong = false;
+		const isHighSurrogate = ch.length === 1 && code >= 0xd800 && code <= 0xdbff;
+		if (isHighSurrogate) return;
+		const cp = ch.codePointAt(0) ?? code;
+		if (prevWord && isAllowlistedCode(prevWord)) {
+			if (
+				((this.#segPendingNetpath === "host" ||
+					this.#segPendingNetpath === "post_at_host") &&
+					isNetpathHostLabelCp(cp)) ||
+				(this.#segPendingNetpath === "userinfo" &&
+					isNetpathUserinfoCp(cp)) ||
+				(this.#segPendingNetpath === "ipv6_zone" &&
+					isPendingNetpathStayCp("ipv6_zone", ch, cp))
+			) {
+				return;
+			}
+			if (
+				this.#inOpenSq &&
+				this.#tentativeSqKind !== "none" &&
+				this.#tentativeSqKind !== "netpath_ipv6_addr" &&
+				!isTentativeSqWake(this.#tentativeSqKind, ch, cp)
+			) {
+				return;
+			}
+			if (
+				this.#suspendedSqQuoteCount !== -1 &&
+				this.#plainQuoteCount === this.#suspendedSqQuoteCount
+			) {
+				return;
+			}
+			// Do not defer `-`/`+`/`.` for compound schemes (matching HEAD): `BANNED-detail` must halt in 1 pull.
+			this.#tryEarlyPlainScan();
+			return;
+		}
+		if (this.#segPendingNetpath !== "none") {
+			if (!isPendingNetpathStayCp(this.#segPendingNetpath, ch, cp)) {
+				this.#segPendingNetpath = "none";
+				this.#tryEarlyPlainScan();
+				return;
+			}
+		}
+		if (
+			this.#tentativeSqKind !== "none" &&
+			isTentativeSqWake(this.#tentativeSqKind, ch, cp)
+		) {
+			this.#tryEarlyPlainScan();
+		}
+	}
+
+	#feedPlain(chunk: string): void {
+		for (let i = 0; i < chunk.length && !this.#foundCode; i++) {
+			const code = chunk.charCodeAt(i);
+			let ch = chunk[i];
+			if (
+				code >= 0xd800 &&
+				code <= 0xdbff &&
+				i + 1 < chunk.length
+			) {
+				const nextCode = chunk.charCodeAt(i + 1);
+				if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+					ch = chunk.slice(i, i + 2);
+					i++;
+				}
+			}
+			if (isPlainBoundary(ch, code)) {
+				if (
+					!this.#plainInsideUnquotedUrl &&
+					this.#unquotedUrlHost === "none"
+				) {
+					if (this.#plainPendingBackslash) {
+						this.#plainPendingBackslash = false;
+						this.#appendPlainChar("\\");
+						if (this.#foundCode) return;
+					}
+					if (this.#plainLen > 0) {
+						const hit = this.#scanCurrentPlainSegment(true);
+						if (hit) {
+							this.#foundCode = hit;
+							return;
+						}
+					}
+				}
+				this.#resetPlainSegment();
+				continue;
+			}
+			if (this.#plainInsideUnquotedUrl) {
+				continue;
+			}
+			if (this.#unquotedUrlHost !== "none") {
+				if (this.#plainPendingBackslash) {
+					this.#plainPendingBackslash = false;
+					if (ch === "/") {
+						this.#unquotedUrlHost = "none";
+						this.#plainInsideUnquotedUrl = true;
+						this.#plainPrevSlash = false;
+						continue;
+					}
+					this.#unquotedUrlHost = "none";
+					this.#appendPlainChar("\\");
+					if (this.#foundCode) return;
+					this.#appendPlainChar(ch);
+					continue;
+				}
+				if (ch === "/" || ch === "?" || ch === "#") {
+					this.#unquotedUrlHost = "none";
+					this.#plainInsideUnquotedUrl = true;
+					this.#plainPrevSlash = false;
+					continue;
+				}
+				if (this.#unquotedUrlHost === "pre_at" && ch === "@") {
+					this.#unquotedUrlHost = "none";
+					this.#plainParts = ["//@"];
+					this.#plainLen = 3;
+					this.#plainPrevSlash = false;
+					this.#plainClosedSqBeforeBuf = false;
+					this.#segHasDoubleSlash = true;
+					this.#segPendingNetpath = "after_at";
+					continue;
+				}
+				if (
+					this.#unquotedUrlHost === "pre_at" &&
+					(ch === "+" || ch === "$")
+				) {
+					this.#unquotedUrlHost = "none";
+					this.#plainParts = ["//", ch];
+					this.#plainLen = 3;
+					this.#plainPrevSlash = false;
+					this.#plainClosedSqBeforeBuf = false;
+					this.#segHasDoubleSlash = true;
+					this.#segPendingNetpath = "userinfo";
+					continue;
+				}
+				const cp = ch.codePointAt(0) ?? code;
+				if (isUnquotedHostCp(cp)) {
+					this.#plainPrevSlash = false;
+					continue;
+				}
+				if (ch === "\\") {
+					this.#plainPendingBackslash = true;
+					this.#plainPrevSlash = false;
+					continue;
+				}
+				this.#unquotedUrlHost = "none";
+			}
+			if (this.#plainPendingBackslash) {
+				this.#plainPendingBackslash = false;
+				if (ch === "/") {
+					this.#appendPlainChar("/");
+					continue;
+				}
+				this.#appendPlainChar("\\");
+				if (this.#foundCode) return;
+			} else if (ch === "\\") {
+				this.#plainPendingBackslash = true;
+				const hasPendingWord = !this.#plainWordTooLong &&
+					isAllowlistedCode(this.#plainWord) &&
+					!(this.#inOpenSq &&
+						this.#tentativeSqKind !== "none" &&
+						!isTentativeSqWake(this.#tentativeSqKind, "\\", 0x5c));
+				const wakesPendingNetpath = this.#segPendingNetpath !== "none" &&
+					!isPendingNetpathStayCp(this.#segPendingNetpath, "\\", 0x5c);
+				const wakesTentativeSq = this.#inOpenSq &&
+					this.#tentativeSqKind !== "none" &&
+					isTentativeSqWake(this.#tentativeSqKind, "\\", 0x5c);
+				if (hasPendingWord || wakesPendingNetpath || wakesTentativeSq) {
+					this.#tryEarlyPlainScan();
+					if (this.#foundCode) return;
+				}
+				continue;
+			}
+			this.#appendPlainChar(ch);
 		}
 	}
 
 	#scanPlainSegment(
-		segment: string,
+		seg: string,
 		finalCheck: boolean,
+		recordState = false,
+		closedSqBeforeSeg = false,
 	): string | undefined {
-		const normalized = segment.replaceAll("\\/", "/");
-		OBS_URL_PATTERN.lastIndex = 0;
-		let cursor = 0;
-		let scrubbed = "";
-		let match: RegExpExecArray | null;
-		while ((match = OBS_URL_PATTERN.exec(normalized)) !== null) {
-			scrubbed += normalized.slice(cursor, match.index) + " ";
-			cursor = match.index + match[0].length;
-			if (
-				!finalCheck &&
-				cursor === normalized.length &&
-				match[0][0] !== "'" &&
-				(match[0].includes("://") || /[/?#]/.test(match[0]))
-			) {
-				this.#plainInsideUnquotedUrl = true;
-			}
-		}
-		if (cursor === 0) scrubbed = normalized;
-		else if (cursor < normalized.length) {
-			scrubbed += normalized.slice(cursor);
-		}
+		const {
+			scrubbed,
+			unquotedUrlToEnd,
+			endsInUnquotedUrlHost,
+			openSqKeepFrom,
+			openSqTentativeKind,
+			openSqCompactKeep,
+			pendingNetpath,
+			compactPendingSeg,
+			pendingSchemeState,
+			trimmedPlainTail,
+		} = scrubPlainUrls(seg, finalCheck, !finalCheck, closedSqBeforeSeg);
 		const found = OBS_RESTRICTION_CODE.exec(scrubbed);
-		if (!found) return undefined;
-		// Without EOF or a hard boundary, a match touching the end of the buffer could
-		// be a truncated prefix such as BANNED_USER cut at 8 KiB.
+		if (!found) {
+			if (
+				recordState &&
+				!finalCheck &&
+				!this.#plainPendingBackslash
+			) {
+				if (unquotedUrlToEnd) {
+					this.#plainInsideUnquotedUrl = true;
+					this.#unquotedUrlHost = "none";
+					this.#plainWord = "";
+					this.#plainWordTooLong = false;
+					this.#segPendingNetpath = "none";
+					this.#tentativeSqKind = "none";
+				} else if (endsInUnquotedUrlHost !== "none") {
+					this.#unquotedUrlHost = endsInUnquotedUrlHost;
+					this.#plainParts = [];
+					this.#plainLen = 0;
+					this.#plainWord = "";
+					this.#plainWordTooLong = false;
+					this.#plainClosedSqBeforeBuf = true;
+					this.#segHasDoubleSlash = false;
+					this.#segPendingNetpath = "none";
+					this.#tentativeSqKind = "none";
+					this.#suspendedSqQuoteCount = -1;
+					this.#pendingColonState = "none";
+				} else if (openSqKeepFrom >= 0) {
+					this.#inOpenSq = true;
+					this.#segPendingNetpath = "none";
+					if (openSqCompactKeep !== undefined) {
+						this.#plainParts = [openSqCompactKeep];
+						this.#plainLen = openSqCompactKeep.length;
+						this.#segHasDoubleSlash = openSqCompactKeep.includes("//");
+					} else {
+						const kept = openSqKeepFrom < seg.length
+							? seg.slice(openSqKeepFrom)
+							: "";
+						this.#plainParts = kept.length > 0 ? [kept] : [];
+						this.#plainLen = kept.length;
+						this.#segHasDoubleSlash = kept.includes("//");
+					}
+					this.#tentativeSqKind = openSqTentativeKind;
+					this.#suspendedSqQuoteCount = this.#tentativeSqKind === "none"
+						? this.#plainQuoteCount
+						: -1;
+				} else {
+					this.#segPendingNetpath = pendingNetpath;
+					if (compactPendingSeg !== undefined) {
+						this.#plainParts = [compactPendingSeg];
+						this.#plainLen = compactPendingSeg.length;
+						this.#plainClosedSqBeforeBuf = false;
+					} else if (!this.#inOpenSq && trimmedPlainTail !== undefined) {
+						this.#plainParts = trimmedPlainTail.length > 0
+							? [trimmedPlainTail]
+							: [];
+						this.#plainLen = trimmedPlainTail.length;
+						this.#plainClosedSqBeforeBuf = true;
+						this.#segHasDoubleSlash = trimmedPlainTail.includes("//");
+					}
+					this.#tentativeSqKind = "none";
+					if (pendingSchemeState !== "none") {
+						this.#pendingColonState = pendingSchemeState;
+					}
+				}
+			}
+			return undefined;
+		}
 		if (!finalCheck && found.index + found[0].length === scrubbed.length) {
 			return undefined;
 		}
@@ -759,9 +2695,10 @@ export async function readRestrictionCode(
 	let total = 0;
 	let eof = false;
 	let truncatedBySlice = false;
+	let leftoverBytes: Uint8Array | null = null;
 	try {
 		while (total < OBS_ERROR_BODY_LIMIT) {
-			if (performance.now() >= deadline) {
+			if (performance.now() >= deadline || controller.signal.aborted) {
 				controller.abort(timeoutError);
 				break;
 			}
@@ -769,6 +2706,10 @@ export async function readRestrictionCode(
 				() => reader.read(),
 				controller.signal,
 			);
+			if (performance.now() >= deadline || controller.signal.aborted) {
+				controller.abort(timeoutError);
+				break;
+			}
 			if (done) {
 				eof = true;
 				break;
@@ -779,39 +2720,86 @@ export async function readRestrictionCode(
 			if (value.byteLength > remaining) {
 				slice = value.subarray(0, remaining);
 				truncatedBySlice = true;
+				leftoverBytes = value.subarray(remaining);
 			}
 			total += slice.byteLength;
 			scanner.feed(decoder.decode(slice, { stream: true }));
-			if (scanner.code) break;
+			if (scanner.done) break;
 		}
-		if (!scanner.code && total > 0) {
+		// Flush incomplete UTF-8 only on confirmed EOF so byte-limit cuts mid-codepoint
+		// never emit U+FFFD and falsely terminate a trailing hostname.
+		if (eof && !scanner.done && total > 0 && !controller.signal.aborted) {
 			scanner.feed(decoder.decode());
 		}
-		if (
-			!scanner.code &&
-			!eof &&
-			!truncatedBySlice &&
-			total >= OBS_ERROR_BODY_LIMIT &&
-			scanner.needsEofProbe()
-		) {
-			while (performance.now() < deadline && !controller.signal.aborted) {
-				const { done, value } = await abortable(
-					() => reader.read(),
-					controller.signal,
-				);
-				if (done) {
-					eof = true;
+		if (!scanner.done && !eof && !controller.signal.aborted) {
+			let colonBudget = 7;
+			let hasUnconsumedLeftover = truncatedBySlice;
+			const needColon = scanner.prepareColonLookahead();
+			if (needColon && leftoverBytes && leftoverBytes.byteLength > 0) {
+				const lookSlice = leftoverBytes.subarray(0, colonBudget);
+				const consumed = scanner.disambiguateColonBytes(lookSlice, decoder);
+				colonBudget -= consumed;
+				hasUnconsumedLeftover = leftoverBytes.byteLength > consumed;
+			}
+			const needBackslash = !scanner.done &&
+				!scanner.needsColonLookahead() &&
+				scanner.prepareBackslashLookahead();
+			if (
+				needBackslash &&
+				leftoverBytes &&
+				leftoverBytes.byteLength > 0
+			) {
+				scanner.disambiguateBackslashByte(leftoverBytes[0]);
+			}
+			const needProbe = !scanner.done && (
+				(scanner.needsColonLookahead() && colonBudget > 0) ||
+				scanner.needsBackslashLookahead() ||
+				(!hasUnconsumedLeftover &&
+					total >= OBS_ERROR_BODY_LIMIT &&
+					scanner.needsEofProbe())
+			);
+			if (needProbe) {
+				while (performance.now() < deadline && !controller.signal.aborted) {
+					const { done, value } = await abortable(
+						() => reader.read(),
+						controller.signal,
+					);
+					if (performance.now() >= deadline || controller.signal.aborted) {
+						controller.abort(timeoutError);
+						break;
+					}
+					if (done) {
+						eof = true;
+						if (!scanner.done && total > 0) {
+							scanner.feed(decoder.decode());
+						}
+						break;
+					}
+					if (!value || value.byteLength === 0) continue;
+					if (scanner.needsColonLookahead() && colonBudget > 0) {
+						const lookSlice = value.subarray(0, colonBudget);
+						const consumed = scanner.disambiguateColonBytes(
+							lookSlice,
+							decoder,
+						);
+						colonBudget -= consumed;
+						if (
+							!scanner.done &&
+							((scanner.needsColonLookahead() && colonBudget > 0) ||
+								(consumed === value.byteLength &&
+									scanner.needsEofProbe()))
+						) {
+							continue;
+						}
+					} else if (scanner.needsBackslashLookahead()) {
+						scanner.disambiguateBackslashByte(value[0]);
+					}
 					break;
 				}
-				if (!value || value.byteLength === 0) continue;
-				break;
 			}
 		}
 	} catch {
-		// Body read, abort, or timeout errors must not mask the HTTP status failure.
-		if (!scanner.code && total > 0) {
-			scanner.feed(decoder.decode());
-		}
+		// Timed-out/aborted reads never synthesize EOF; ignore partial UTF-8 tails.
 	} finally {
 		clearTimeout(timer);
 		signal?.removeEventListener("abort", onCallerAbort);

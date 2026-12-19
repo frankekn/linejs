@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { type BaseClient, InternalError } from "../core/mod.ts";
+import { markNeverDispatched } from "../core/utils/error.ts";
 import { MimeType } from "./mime.ts";
 import crypto from "node:crypto";
 import type { Message } from "@frankekn/linejs-types";
@@ -402,7 +403,9 @@ export class LineObs {
 			params["cat"] = "original";
 		}
 		if (!(to[0] === "u" || to[0] === "c")) {
-			throw new InternalError("ObsError", "Invalid mid");
+			throw markNeverDispatched(
+				new InternalError("ObsError", "Invalid mid"),
+			);
 		}
 		let keyMaterial!: string;
 		let edata: Blob | null = null;

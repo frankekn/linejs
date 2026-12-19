@@ -242,14 +242,26 @@ export class SquareChat extends TypedEventEmitter<SquareChatEvents> {
 					try {
 						this.#dispatchEvent(event);
 					} catch (e) {
-						if (param.onError) param.onError(e);
+						this.#reportError(param.onError, e);
 					}
 				}
 				await new Promise<void>((resolve) => setTimeout(resolve, 1000));
 			} catch (e) {
-				if (param.onError) param.onError(e);
+				this.#reportError(param.onError, e);
 				await new Promise<void>((resolve) => setTimeout(resolve, 2000));
 			}
+		}
+	}
+
+	#reportError(
+		onError: ((error: unknown) => void | Promise<void>) | undefined,
+		error: unknown,
+	): void {
+		if (!onError) return;
+		try {
+			void Promise.resolve(onError(error)).catch(() => {});
+		} catch {
+			// A broken error callback must not abort the rest of the batch.
 		}
 	}
 

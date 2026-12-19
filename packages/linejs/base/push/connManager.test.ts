@@ -379,3 +379,51 @@ Deno.test("_OnPushResponse still delivers events when fetchMyEvents succeeds", a
 		"[LEGY/PUSH] SQ_fetchMyEvents",
 	]);
 });
+
+// Restored talk sync cursors are bigints. The diagnostic log used to
+// `JSON.stringify` the sign-on request, which throws on bigint and kept the
+// talk fetcher from ever starting.
+Deno.test("InitAndRead sends bigint talk sync cursors without throwing", async () => {
+	const sync = {
+		revision: 9007199254740993n,
+		globalRev: 2n,
+		individualRev: 3n,
+	};
+	const stub = stubClient({});
+	stub.client.poll.sync.talk = sync;
+	const manager = new ConnManager(stub.client as never);
+	const requests: { service: number; args: unknown }[] = [];
+	let reads = 0;
+	manager.conns = [
+		{
+			writeRequest: () => Promise.resolve(),
+			read: () => {
+				reads++;
+				return Promise.resolve();
+			},
+			close: () => {},
+		},
+	] as never;
+	manager.buildAndSendSignOnRequest = (
+		(_conn: unknown, service: number, args: unknown) => {
+			requests.push({ service, args });
+			return Promise.resolve({ payload: new Uint8Array(0), id: 1 });
+		}
+	) as never;
+
+	await manager.InitAndRead([3, 8]);
+
+	assertEquals(reads, 1);
+	assertEquals(
+		requests.map((r) => r.service),
+		[3, 8],
+	);
+	assertEquals(requests[1].args, {
+		request: {
+			lastRevision: sync.revision,
+			count: 100,
+			lastGlobalRevision: sync.globalRev,
+			lastIndividualRevision: sync.individualRev,
+		},
+	});
+});

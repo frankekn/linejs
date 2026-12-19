@@ -365,17 +365,21 @@ export class TalkService implements BaseService {
 		to: string;
 		text: string;
 	}): Promise<CompactMessageResponse> {
-		const seqId = await this.client.getReqseq();
-		if (
-			await this.#requiresGroupKey(options.to) ||
-			(this.client.e2ee?.guardGroupSends &&
-				this.client.e2ee.sealingKnown(options.to))
-		) {
-			throw markNeverDispatched(
-				new InternalError("GroupKeyUnsafe", "Plain group send disabled"),
-			);
+		let seqId: number;
+		let body: Uint8Array;
+		try {
+			seqId = await this.client.getReqseq();
+			if (
+				await this.#requiresGroupKey(options.to) ||
+				(this.client.e2ee?.guardGroupSends &&
+					this.client.e2ee.sealingKnown(options.to))
+			) {
+				throw new InternalError("GroupKeyUnsafe", "Plain group send disabled");
+			}
+			body = packCompactPlainMessage(seqId, options.to, options.text);
+		} catch (error) {
+			throw markNeverDispatched(error);
 		}
-		const body = packCompactPlainMessage(seqId, options.to, options.text);
 		return await this.#requestCompactMessage(
 			COMPACT_PLAIN_MESSAGE_ENDPOINT,
 			seqId,
@@ -390,28 +394,32 @@ export class TalkService implements BaseService {
 		text?: string;
 		chunks?: readonly Uint8Array[];
 	}): Promise<CompactMessageResponse> {
-		let chunks = options.chunks;
-		if (
-			chunks && await this.#requiresGroupKey(options.to)
-		) {
-			const key = await this.client.e2ee.groupSendKey(options.to);
-			if (!matchesGroupKey(chunks, key.keyId)) {
-				throw markNeverDispatched(
-					new InternalError("GroupKeyUnsafe", "Group key changed"),
+		let seqId: number;
+		let body: Uint8Array;
+		try {
+			let chunks = options.chunks;
+			if (
+				chunks && await this.#requiresGroupKey(options.to)
+			) {
+				const key = await this.client.e2ee.groupSendKey(options.to);
+				if (!matchesGroupKey(chunks, key.keyId)) {
+					throw new InternalError("GroupKeyUnsafe", "Group key changed");
+				}
+			}
+			if (!chunks) {
+				if (options.text === undefined) {
+					throw new TypeError("sendCompactE2EEMessage requires text or chunks");
+				}
+				chunks = await this.client.e2ee.encryptE2EEMessage(
+					options.to,
+					options.text,
 				);
 			}
+			seqId = await this.client.getReqseq();
+			body = packCompactE2EEMessage(seqId, options.to, chunks);
+		} catch (error) {
+			throw markNeverDispatched(error);
 		}
-		if (!chunks) {
-			if (options.text === undefined) {
-				throw new TypeError("sendCompactE2EEMessage requires text or chunks");
-			}
-			chunks = await this.client.e2ee.encryptE2EEMessage(
-				options.to,
-				options.text,
-			);
-		}
-		const seqId = await this.client.getReqseq();
-		const body = packCompactE2EEMessage(seqId, options.to, chunks);
 		return await this.#requestCompactMessage(
 			COMPACT_E2EE_MESSAGE_ENDPOINT,
 			seqId,
@@ -427,9 +435,11 @@ export class TalkService implements BaseService {
 		beforeDispatch?: () => void,
 	): Promise<CompactMessageResponse> {
 		if (this.client?.disabled) {
-			throw new InternalError(
-				"ClientClosed",
-				"Request aborted: client has been disabled (logged out)",
+			throw markNeverDispatched(
+				new InternalError(
+					"ClientClosed",
+					"Request aborted: client has been disabled (logged out)",
+				),
 			);
 		}
 		const requestAuthToken = this.client.authToken;

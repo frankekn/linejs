@@ -233,7 +233,7 @@ export class E2EE {
 	public onGroupKeyWarning?: (
 		chat: string,
 		warning: "legacy" | "mixed" | "missing" | undefined,
-	) => void;
+	) => boolean | void;
 	// Track only the latest generation seen per chat, within this client.
 	private groupStatus = new Map<
 		string,
@@ -251,10 +251,17 @@ export class E2EE {
 		at: number,
 		legacy: boolean,
 		mode = 0,
+		authoritative = false,
 	): void {
 		if (!this.onGroupKeyWarning || !Number.isFinite(at)) return;
 		const last = this.groupStatus.get(mid);
-		if (last && last.id !== id && at <= last.at) return;
+		if (last && last.id !== id && !authoritative) {
+			if (id >= 0 && last.id >= 0) {
+				if (id < last.id) return;
+			} else if (at <= last.at) {
+				return;
+			}
+		}
 		const same = last?.id === id;
 		const modes = (same ? last.modes : 0) | mode;
 		const warning = id < 0
@@ -262,13 +269,15 @@ export class E2EE {
 			: legacy
 			? (modes === 3 ? "mixed" : "legacy")
 			: undefined;
+		if (last?.warning !== warning) {
+			if (this.onGroupKeyWarning(mid, warning) === false) return;
+		}
 		this.groupStatus.set(mid, {
 			id,
-			at: same ? Math.max(last.at, at) : at,
+			at: last && (same || authoritative) ? Math.max(last.at, at) : at,
 			modes,
 			warning,
 		});
-		if (last?.warning !== warning) this.onGroupKeyWarning(mid, warning);
 	}
 
 	// A room can start plain. Once this client learns otherwise, neither a
@@ -305,10 +314,10 @@ export class E2EE {
 			group = await this.getE2EELocalPublicKey(mid) as GroupKey;
 		} catch (error) {
 			if (
-				this.guardGroupSends && /^[cr]/.test(mid) &&
+				this.sealingKnown(mid) &&
 				error instanceof InternalError && error.data?.code === "NOT_FOUND"
 			) {
-				this.observeGroup(mid, -1, Date.now(), false);
+				this.observeGroup(mid, -1, Date.now(), false, 0, true);
 				throw new InternalError("GroupKeyUnsafe", "Group key unavailable");
 			}
 			throw error;
@@ -316,7 +325,7 @@ export class E2EE {
 		if (this.guardGroupSends && /^[cr]/.test(mid)) {
 			const raw = Buffer.from(group.privKey, "base64");
 			const unsafe = raw.length !== 32 || !isClampedX25519(raw);
-			this.observeGroup(mid, group.keyId, Date.now(), unsafe);
+			this.observeGroup(mid, group.keyId, Date.now(), unsafe, 0, true);
 			if (unsafe) {
 				throw new InternalError("GroupKeyUnsafe", "Incompatible group key");
 			}
@@ -1633,6 +1642,7 @@ export class E2EE {
 				parseInt(specVersion),
 				contentType as number,
 				isGroupKey,
+				Number(messageObj.createdTime),
 			);
 		} else {
 			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK, isGroupKey);
@@ -1728,6 +1738,7 @@ export class E2EE {
 				parseInt(specVersion),
 				contentType as number,
 				isGroupKey,
+				Number(messageObj.createdTime),
 			);
 		} else {
 			decrypted = this.decryptE2EEMessageV1(chunks, privK, pubK, isGroupKey);

@@ -7,6 +7,7 @@ import {
 import { Buffer } from "node:buffer";
 import crypto from "node:crypto";
 import { sharedKey } from "curve25519-js";
+import { InternalError } from "../core/mod.ts";
 import { clampX25519, E2EE, isClampedX25519, x25519Unclamped } from "./mod.ts";
 
 // #301: the LINE apps run X25519 over all 256 bits of a group key without
@@ -135,7 +136,9 @@ Deno.test("decryptE2EEMessageV2 — an unclamped group key reads both convention
 		)
 			.text;
 	const warnings: (string | undefined)[] = [];
-	e2ee.onGroupKeyWarning = (_chat, warning) => warnings.push(warning);
+	e2ee.onGroupKeyWarning = (_chat, warning) => {
+		warnings.push(warning);
+	};
 	const observe = (chunks: Buffer[], at: number) =>
 		e2ee.decryptE2EEMessageV2(
 			"c-group",
@@ -281,4 +284,198 @@ Deno.test("tryRegisterE2EEGroupKey — registers a clamped group key", async () 
 		]);
 		assert(isClampedX25519(groupKey));
 	}
+});
+
+Deno.test("onGroupKeyWarning false veto leaves groupStatus uncommitted and clock skew stays accurate", async () => {
+	const groupKey = unclampedKey();
+	const safeKey = clampX25519(crypto.randomBytes(32));
+	const self = clampX25519(crypto.randomBytes(32));
+	const senderPub = Buffer.from(sharedKey(self, BASE));
+	const e2ee = fakeE2EE();
+	const aad7 = e2ee.generateAAD("c-group", "u-self", 3, 7, 2, 0);
+	const legacyMsg = groupMessage(
+		e2ee,
+		x25519Unclamped(groupKey, senderPub),
+		aad7,
+		"legacy",
+	);
+
+	let suppress = true;
+	const delivered: (string | undefined)[] = [];
+	e2ee.onGroupKeyWarning = (_chat, warning) => {
+		if (suppress) return false;
+		delivered.push(warning);
+	};
+
+	// Declined callback must not lock groupStatus to "legacy".
+	e2ee.decryptE2EEMessageV2(
+		"c-group",
+		"u-self",
+		legacyMsg,
+		groupKey,
+		senderPub,
+		2,
+		0,
+		true,
+		1000,
+	);
+	assertEquals(delivered, []);
+	suppress = false;
+	e2ee.decryptE2EEMessageV2(
+		"c-group",
+		"u-self",
+		legacyMsg,
+		groupKey,
+		senderPub,
+		2,
+		0,
+		true,
+		1000,
+	);
+	assertEquals(delivered, ["legacy"]);
+
+	// Clock skew behind server createdTime: future server time must not block authoritative groupSendKey clearing warning.
+	e2ee.guardGroupSends = true;
+	const futureServerTime = Date.now() + 60 * 60 * 1000;
+	e2ee.decryptE2EEMessageV2(
+		"c-group",
+		"u-self",
+		legacyMsg,
+		groupKey,
+		senderPub,
+		2,
+		0,
+		true,
+		futureServerTime,
+	);
+	e2ee.getE2EELocalPublicKey = () =>
+		Promise.resolve({ keyId: 8, privKey: safeKey.toString("base64") });
+	await e2ee.groupSendKey("c-group");
+	assertEquals(delivered, ["legacy", undefined]);
+
+	// Clock skew ahead of server createdTime: rotating to a newer legacy keyId (9 > 8) still warns even with an older server timestamp.
+	const aad9 = e2ee.generateAAD("c-group", "u-self", 3, 9, 2, 0);
+	const newerLegacy = groupMessage(
+		e2ee,
+		x25519Unclamped(groupKey, senderPub),
+		aad9,
+		"newer-legacy",
+	);
+	newerLegacy[4][3] = 9;
+	e2ee.decryptE2EEMessageV2(
+		"c-group",
+		"u-self",
+		newerLegacy,
+		groupKey,
+		senderPub,
+		2,
+		0,
+		true,
+		100,
+	);
+	assertEquals(delivered, ["legacy", undefined, "legacy"]);
+});
+
+Deno.test("decryptE2EELocationMessage and decryptE2EEDataMessage report group key warnings", async () => {
+	const groupKey = unclampedKey();
+	const self = clampX25519(crypto.randomBytes(32));
+	const selfPub = Buffer.from(sharedKey(self, BASE));
+	const e2ee = fakeE2EE();
+	e2ee.getE2EESelfKeyData = () =>
+		Promise.resolve({
+			keyId: 3,
+			privKey: self.toString("base64"),
+			pubKey: selfPub.toString("base64"),
+		});
+	e2ee.getE2EELocalPublicKey = () =>
+		Promise.resolve({ keyId: 7, privKey: groupKey.toString("base64") });
+
+	const warnings: { chat: string; warning: string | undefined }[] = [];
+	e2ee.onGroupKeyWarning = (chat, warning) => {
+		warnings.push({ chat, warning });
+	};
+
+	const locSalt = crypto.randomBytes(16);
+	const locNonce = crypto.randomBytes(12);
+	const locAad = e2ee.generateAAD("c-loc", "u-self", 3, 7, 2, 15);
+	const locSecret = Buffer.from(
+		sharedKey(self, x25519Unclamped(groupKey, BASE)),
+	);
+	const locBody = e2ee.encryptE2EEMessageV2(
+		Buffer.from(JSON.stringify({ location: { latitude: 1, longitude: 2 } })),
+		e2ee.getSHA256Sum(locSecret, locSalt, "Key"),
+		locNonce,
+		locAad,
+	);
+	await e2ee.decryptE2EELocationMessage({
+		to: "c-loc",
+		from: "u-self",
+		toType: "GROUP",
+		contentType: "LOCATION",
+		createdTime: 2000,
+		chunks: [
+			locSalt,
+			locBody,
+			locNonce,
+			Buffer.from([0, 0, 0, 3]),
+			Buffer.from([0, 0, 0, 7]),
+		],
+		contentMetadata: { e2eeVersion: "2" },
+	} as never);
+
+	const dataSalt = crypto.randomBytes(16);
+	const dataNonce = crypto.randomBytes(12);
+	const dataAad = e2ee.generateAAD("c-data", "u-self", 3, 7, 2, 1);
+	const dataSecret = Buffer.from(
+		sharedKey(self, x25519Unclamped(groupKey, BASE)),
+	);
+	const dataBody = e2ee.encryptE2EEMessageV2(
+		Buffer.from(JSON.stringify({ keyMaterial: "abc" })),
+		e2ee.getSHA256Sum(dataSecret, dataSalt, "Key"),
+		dataNonce,
+		dataAad,
+	);
+	await e2ee.decryptE2EEDataMessage({
+		to: "c-data",
+		from: "u-self",
+		toType: "GROUP",
+		contentType: "IMAGE",
+		createdTime: 3000,
+		chunks: [
+			dataSalt,
+			dataBody,
+			dataNonce,
+			Buffer.from([0, 0, 0, 3]),
+			Buffer.from([0, 0, 0, 7]),
+		],
+		contentMetadata: { e2eeVersion: "2" },
+	} as never);
+
+	assertEquals(warnings, [
+		{ chat: "c-loc", warning: "legacy" },
+		{ chat: "c-data", warning: "legacy" },
+	]);
+});
+
+Deno.test("groupSendKey on an unsealed room with NOT_FOUND emits no warning and keeps room unsealed", async () => {
+	const e2ee = fakeE2EE();
+	e2ee.guardGroupSends = true;
+	const warnings: (string | undefined)[] = [];
+	e2ee.onGroupKeyWarning = (_chat, warning) => {
+		warnings.push(warning);
+	};
+	const notFound = new InternalError("RequestError", "NOT_FOUND", {
+		code: "NOT_FOUND",
+	});
+	e2ee.getE2EELocalPublicKey = () => Promise.reject(notFound);
+
+	let caught: unknown;
+	try {
+		await e2ee.groupSendKey("r-plain");
+	} catch (error) {
+		caught = error;
+	}
+	assertEquals(caught, notFound);
+	assertEquals(warnings, []);
+	assertEquals(e2ee.sealingKnown("r-plain"), false);
 });

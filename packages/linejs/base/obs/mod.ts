@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { type BaseClient, InternalError } from "../core/mod.ts";
 import { markNeverDispatched } from "../core/utils/error.ts";
+import { chunkDigests } from "../e2ee/mod.ts";
 import { MimeType } from "./mime.ts";
 import crypto from "node:crypto";
 import type { Message } from "@frankekn/linejs-types";
@@ -410,6 +411,7 @@ export class LineObs {
 		let keyMaterial!: string;
 		let edata: Blob | null = null;
 		let edataSize = 0;
+		let videoDigests: Uint8Array<ArrayBuffer> | null = null;
 		{
 			let plainBuf: ArrayBuffer | null = await data.arrayBuffer();
 			// LINE clients verify videos chunk by chunk while streaming them and
@@ -421,6 +423,20 @@ export class LineObs {
 			);
 			plainBuf = null;
 			keyMaterial = encrypted.keyMaterial;
+			if (oType === "video" && encrypted.encryptedData.length > 32) {
+				// LINE official clients require the __ud-hash sidecar (concatenated
+				// 32-byte SHA-256 digests of each 128 KiB ciphertext chunk) to stream
+				// and verify E2EE videos (#291). Compute it before releasing the
+				// encrypted buffer so large videos do not stay retained in memory.
+				videoDigests = toBodyBytes(
+					chunkDigests(
+						encrypted.encryptedData.subarray(
+							0,
+							encrypted.encryptedData.length - 32,
+						),
+					),
+				);
+			}
 			edata = new Blob([toBodyBytes(encrypted.encryptedData)]);
 			edataSize = edata.size;
 		}
@@ -447,7 +463,12 @@ export class LineObs {
 				"Object upload returned no objId",
 			);
 		}
-		if (oType === "image" || oType === "gif" || oType === "video") {
+		// Skip __ud-preview for videos without a preview image: the video itself
+		// uses chunked HMAC, so uploading edata as an image preview fails
+		// decryption on official clients (#291).
+		if (
+			oType === "image" || oType === "gif" || (oType === "video" && preview)
+		) {
 			let previewEdata: Blob;
 			if (preview) {
 				edata = null;
@@ -461,7 +482,7 @@ export class LineObs {
 			} else {
 				previewEdata = edata;
 			}
-			const { objId: objId2, headers } = await this
+			const { objId: objId2 } = await this
 				.uploadObjectForService({
 					data: previewEdata,
 					oType: "file",
@@ -469,14 +490,23 @@ export class LineObs {
 					params,
 				});
 			if (objId !== objId2) {
-				throw new InternalError(
-					"ObsError",
-					"objId not match: " + JSON.stringify(Object.fromEntries(headers)),
-					{
-						headers: Object.fromEntries(headers),
-					},
-				);
+				// The response headers stay out: they can carry the next access
+				// token. Object IDs are no credential; fetching one needs the token.
+				throw new InternalError("ObsError", "objId not match", {
+					objId,
+					previewObjId: objId2,
+				});
 			}
+		}
+		edata = null;
+		if (videoDigests) {
+			await this.uploadObjectForService({
+				data: new Blob([videoDigests]),
+				oType: "file",
+				filename: "hash",
+				obsPath: `${serviceName}/${obsNamespace}/${objId}__ud-hash`,
+				params,
+			});
 		}
 
 		const chunks = await this.client.e2ee.encryptE2EEMessage(

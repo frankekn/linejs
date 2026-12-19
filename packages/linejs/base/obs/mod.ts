@@ -412,8 +412,12 @@ export class LineObs {
 		let edataSize = 0;
 		{
 			let plainBuf: ArrayBuffer | null = await data.arrayBuffer();
+			// LINE clients verify videos chunk by chunk while streaming them and
+			// refuse to play one tagged over the whole ciphertext (#291).
 			const encrypted = await this.client.e2ee.encryptByKeyMaterial(
 				Buffer.from(plainBuf),
+				undefined,
+				oType === "video" ? { chunked: true } : {},
 			);
 			plainBuf = null;
 			keyMaterial = encrypted.keyMaterial;
@@ -421,11 +425,21 @@ export class LineObs {
 			edataSize = edata.size;
 		}
 		const tempId = "reqid-" + crypto.randomUUID();
+		const mediaName = filename || "line." + ext;
 		const { objId } = await this.uploadObjectForService({
 			data: edata,
 			oType: "file",
 			obsPath: `${serviceName}/${obsNamespace}/${tempId}`,
 			params,
+			// LINE clients stream a video straight from obs and give up on an
+			// object stored as an anonymous application/octet-stream attachment.
+			// The LINE app stores it under its file name and video MIME type (#291).
+			...(oType === "video"
+				? {
+					filename: mediaName,
+					addHeaders: { "content-type": data.type || "video/mp4" },
+				}
+				: {}),
 		});
 		if (!objId) {
 			throw new InternalError(
@@ -467,7 +481,7 @@ export class LineObs {
 
 		const chunks = await this.client.e2ee.encryptE2EEMessage(
 			to,
-			{ keyMaterial, fileName: filename || "line." + ext },
+			{ keyMaterial, fileName: mediaName },
 			contentType,
 		);
 
@@ -491,6 +505,10 @@ export class LineObs {
 		delete callerMetadata.DOWNLOAD_URL;
 		delete callerMetadata.PREVIEW_URL;
 
+		// The LINE app reports a video's ciphertext length without the 32-byte
+		// tag; other media keep the historical full length.
+		const fileSize = oType === "video" ? edataSize - 32 : edataSize;
+
 		return await this.client.talk.sendMessage({
 			to,
 			chunks,
@@ -499,14 +517,17 @@ export class LineObs {
 				...callerMetadata,
 				SID: obsNamespace,
 				OID: objId,
-				FILE_SIZE: edataSize.toString(),
+				FILE_SIZE: fileSize.toString(),
 				e2eeVersion: "2",
-				...(oType === "image" || oType === "gif" || oType === "video")
+				// The LINE app marks an E2EE video like this and sends no
+				// MEDIA_CONTENT_INFO for it (#291).
+				...(oType === "video" ? { e2eeMark: "2", contentType: "2" } : {}),
+				...(oType === "image" || oType === "gif")
 					? {
 						MEDIA_CONTENT_INFO: JSON.stringify(
 							{
 								category: "original",
-								fileSize: edataSize,
+								fileSize,
 								extension: ext,
 								animated: oType == "gif",
 							},

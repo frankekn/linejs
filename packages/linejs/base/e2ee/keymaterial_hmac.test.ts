@@ -114,3 +114,47 @@ Deno.test("decryptByKeyMaterial still rejects a tampered chunk-digest video", as
 		"HMAC verification failed",
 	);
 });
+
+Deno.test("encryptByKeyMaterial with chunked option matches LINE video construction and round-trips", async () => {
+	const e2ee = makeE2EE();
+	// Two full chunks and a partial third, so the chunking matters.
+	const raw = crypto.randomBytes(MEDIA_TAG_CHUNK * 2 + 4097);
+	const { keyMaterial, encryptedData } = await e2ee.encryptByKeyMaterial(
+		raw,
+		undefined,
+		{ chunked: true },
+	);
+	const enc = encryptedData.subarray(0, -32);
+	const { macKey } = await e2ee.deriveKeyMaterial(
+		Buffer.from(keyMaterial, "base64"),
+	);
+	const hashes = [0, 1, 2].map((i) =>
+		crypto
+			.createHash("sha256")
+			.update(enc.subarray(i * MEDIA_TAG_CHUNK, (i + 1) * MEDIA_TAG_CHUNK))
+			.digest()
+	);
+	assertEquals(chunkDigests(enc), Buffer.concat(hashes));
+	assertEquals(
+		encryptedData.subarray(-32),
+		crypto.createHmac("sha256", macKey).update(Buffer.concat(hashes)).digest(),
+	);
+	const decrypted = await e2ee.decryptByKeyMaterial(encryptedData, keyMaterial);
+	assert(decrypted.equals(raw));
+});
+
+Deno.test("decryptByKeyMaterial rejects a tampered chunk produced with chunked option", async () => {
+	const e2ee = makeE2EE();
+	const { keyMaterial, encryptedData } = await e2ee.encryptByKeyMaterial(
+		crypto.randomBytes(MEDIA_TAG_CHUNK + 10),
+		undefined,
+		{ chunked: true },
+	);
+	const tampered = Buffer.from(encryptedData);
+	tampered[MEDIA_TAG_CHUNK + 3] ^= 0x01; // inside the second chunk
+	await assertRejects(
+		() => e2ee.decryptByKeyMaterial(tampered, keyMaterial),
+		InternalError as never,
+		"HMAC verification failed",
+	);
+});

@@ -2174,6 +2174,13 @@ export class E2EE {
 	async encryptByKeyMaterial(
 		rawData: Buffer,
 		keyMaterial?: Buffer,
+		options: {
+			/**
+			 * Tag the ciphertext the way LINE tags videos: an HMAC over the
+			 * SHA-256 of each 128 KiB chunk instead of over the ciphertext.
+			 */
+			chunked?: boolean;
+		} = {},
 	): Promise<{ keyMaterial: string; encryptedData: Buffer }> {
 		// Encrypt file for E2EE Next
 		if (!keyMaterial) {
@@ -2185,7 +2192,10 @@ export class E2EE {
 			keys.nonce,
 			rawData,
 		);
-		const sign = this.signData(encData, keys.macKey);
+		const sign = this.signData(
+			options.chunked ? chunkDigests(encData) : encData,
+			keys.macKey,
+		);
 
 		return {
 			keyMaterial: keyMaterial.toString("base64"),

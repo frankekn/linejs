@@ -3,12 +3,21 @@ import { Buffer } from "node:buffer";
 import { TalkMessage } from "../../client/features/message/talk.ts";
 import { LineObs } from "./mod.ts";
 
-/** Per-call record of (data.size, obsPath) so tests can assert which
- *  blob was uploaded as the main object vs the preview. */
-type UploadRecord = { size: number; obsPath: string };
+/** Per-call record of (data.size, obsPath, filename, addHeaders) so tests can
+ *  assert which blob and headers were uploaded as the main object vs the preview. */
+type UploadRecord = {
+	size: number;
+	obsPath: string;
+	filename?: string;
+	addHeaders?: Record<string, string>;
+};
 
 function fakeClient() {
-	const e2eeCalls: { rawSize: number; keyMaterial?: string }[] = [];
+	const e2eeCalls: {
+		rawSize: number;
+		keyMaterial?: string;
+		chunked?: boolean;
+	}[] = [];
 	const sendMessageCalls: unknown[] = [];
 	return {
 		records: [] as UploadRecord[],
@@ -16,10 +25,15 @@ function fakeClient() {
 		sendMessageCalls,
 		mock: {
 			e2ee: {
-				encryptByKeyMaterial(rawData: Buffer, keyMaterial?: Buffer) {
+				encryptByKeyMaterial(
+					rawData: Buffer,
+					keyMaterial?: Buffer,
+					options?: { chunked?: boolean },
+				) {
 					e2eeCalls.push({
 						rawSize: rawData.length,
 						keyMaterial: keyMaterial?.toString("base64"),
+						chunked: options?.chunked,
 					});
 					return Promise.resolve({
 						keyMaterial: keyMaterial
@@ -54,8 +68,15 @@ function makeObs(): {
 	obs.uploadObjectForService = ((opts: {
 		data: Blob;
 		obsPath: string;
+		filename?: string;
+		addHeaders?: Record<string, string>;
 	}) => {
-		fake.records.push({ size: opts.data.size, obsPath: opts.obsPath });
+		fake.records.push({
+			size: opts.data.size,
+			obsPath: opts.obsPath,
+			filename: opts.filename,
+			addHeaders: opts.addHeaders,
+		});
 		return Promise.resolve({
 			objId: "OBJ-1",
 			headers: new Headers(),
@@ -301,15 +322,11 @@ Deno.test("uploadMediaByE2EE — video duration preserves encrypted preview and 
 	assertEquals(metadata, {
 		SID: "emv",
 		OID: "OBJ-1",
-		FILE_SIZE: "1032",
+		FILE_SIZE: "1000",
 		e2eeVersion: "2",
 		DURATION: "4200",
-		MEDIA_CONTENT_INFO: JSON.stringify({
-			category: "original",
-			fileSize: 1032,
-			extension: "mp4",
-			animated: false,
-		}),
+		e2eeMark: "2",
+		contentType: "2",
 	});
 	assertEquals(fake.records.map((record) => record.size), [1032, 52]);
 	assert(fake.records[0].obsPath.startsWith("talk/emv/reqid-"));
@@ -383,4 +400,72 @@ Deno.test("uploadMediaByE2EE — empty objId throws ObsError instead of calling 
 		"Object upload returned no objId",
 	);
 	assertEquals(fake.sendMessageCalls.length, 0);
+});
+
+// LINE clients refuse to play a video whose tag covers the whole ciphertext;
+// they expect the chunked video tag (#291). Thumbnails and other media keep
+// the whole-ciphertext tag.
+Deno.test("uploadMediaByE2EE — only the video itself gets the chunked tag", async () => {
+	for (const oType of ["image", "gif", "audio", "file", "video"] as const) {
+		const { obs, fake } = makeObs();
+		await obs.uploadMediaByE2EE({
+			data: new Blob([new Uint8Array(10)]),
+			oType,
+			to: "u-recipient",
+			preview: oType === "audio" || oType === "file"
+				? undefined
+				: new Blob(["thumb"]),
+		});
+		assertEquals(
+			fake.e2eeCalls[0].chunked,
+			oType === "video" ? true : undefined,
+			oType,
+		);
+		for (const call of fake.e2eeCalls.slice(1)) {
+			assertEquals(call.chunked, undefined, `${oType} preview`);
+		}
+	}
+});
+
+// Official clients cannot stream a video stored as an anonymous
+// application/octet-stream attachment; the LINE app stores it under its file
+// name and video MIME type (#291). Other media keep the old upload.
+Deno.test("uploadMediaByE2EE — a video is stored under its name and MIME type", async () => {
+	const { obs, fake } = makeObs();
+	await obs.uploadMediaByE2EE({
+		data: new Blob([new Uint8Array(10)], { type: "video/quicktime" }),
+		oType: "video",
+		to: "u-user",
+		filename: "clip.mov",
+	});
+	assertEquals(fake.records[0].filename, "clip.mov");
+	assertEquals(fake.records[0].addHeaders, {
+		"content-type": "video/quicktime",
+	});
+	assertEquals(fake.records[1].filename, undefined);
+	assertEquals(fake.records[1].addHeaders, undefined);
+
+	const untyped = makeObs();
+	await untyped.obs.uploadMediaByE2EE({
+		data: new Blob([new Uint8Array(10)]),
+		oType: "video",
+		to: "u-user",
+		filename: "clip.mp4",
+	});
+	assertEquals(untyped.fake.records[0].addHeaders, {
+		"content-type": "video/mp4",
+	});
+
+	for (const oType of ["image", "gif", "audio", "file"] as const) {
+		const other = makeObs();
+		await other.obs.uploadMediaByE2EE({
+			data: new Blob([new Uint8Array(10)], { type: "image/png" }),
+			oType,
+			to: "u-user",
+			filename: "a.png",
+		});
+		assertEquals(other.fake.records[0].filename, undefined, oType);
+		assertEquals(other.fake.records[0].addHeaders, undefined, oType);
+		assertEquals(sentMetadata(other.fake).e2eeMark, undefined, oType);
+	}
 });

@@ -96,3 +96,48 @@ Deno.test("SquareChat.listen — a throwing listener is reported and the batch g
 	assertStrictEquals(errors.length, 1);
 	assertStrictEquals((errors[0] as Error).message, "listener failed");
 });
+
+Deno.test("SquareChat.listen — a throwing onError handler does not drop remaining batch events", async () => {
+	const { chat, controller } = listenTo([
+		received("1", "NONE", "first"),
+		received("2", "NONE", "second"),
+	]);
+	const ids: string[] = [];
+	chat.on("message", (message) => {
+		ids.push(message.raw.message.id);
+		if (message.raw.message.id === "1") throw new Error("listener failed");
+	});
+
+	await chat.listen({
+		syncToken: "S0",
+		signal: controller.signal,
+		onError: () => {
+			throw new Error("broken error handler");
+		},
+	});
+
+	assertEquals(ids, ["1", "2"]);
+});
+
+Deno.test("SquareChat.listen — an async onError rejection does not drop batch events or crash", async () => {
+	const { chat, controller } = listenTo([
+		received("1", "NONE", "first"),
+		received("2", "NONE", "second"),
+	]);
+	const ids: string[] = [];
+	chat.on("message", (message) => {
+		ids.push(message.raw.message.id);
+		if (message.raw.message.id === "1") throw new Error("listener failed");
+	});
+
+	await chat.listen({
+		syncToken: "S0",
+		signal: controller.signal,
+		onError: async () => {
+			await Promise.resolve();
+			throw new Error("async error handler");
+		},
+	});
+
+	assertEquals(ids, ["1", "2"]);
+});

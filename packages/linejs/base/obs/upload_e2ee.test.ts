@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { Buffer } from "node:buffer";
 import { InternalError } from "../core/mod.ts";
+import { sendNeverDispatched } from "../core/utils/error.ts";
 import { chunkDigests, MEDIA_TAG_CHUNK } from "../e2ee/mod.ts";
 import { TalkMessage } from "../../client/features/message/talk.ts";
 import { LineObs } from "./mod.ts";
@@ -609,4 +610,177 @@ Deno.test("uploadMediaByE2EE — __ud-hash carries 128 KiB ciphertext chunk SHA-
 	assertEquals(uploaded[1].filename, "hash");
 	assertEquals(uploaded[1].bytes, chunkDigests(Buffer.from(ciphertext)));
 	assertEquals(uploaded[1].bytes.length, 64);
+});
+
+Deno.test("uploadMediaByE2EE — restriction codes across main, preview, and __ud-hash preserve code, scrub body, and mark never dispatched", async () => {
+	const signedUrl = "https://obs.line-apps.com/secret?sig=LEAK";
+	for (
+		const [failStep, code] of [
+			[0, "EXCESSIVE_ACCESS"],
+			[1, "ABUSE_BLOCK"],
+			[2, "BANNED"],
+		] as const
+	) {
+		let call = 0;
+		const sendCalls: unknown[] = [];
+		const obs = new LineObs({
+			request: { getHeader: () => ({}) },
+			log() {},
+			fetch: () => {
+				const idx = call++;
+				if (idx === failStep) {
+					return Promise.resolve(
+						new Response(`<html>${code} ${signedUrl}</html>`, { status: 429 }),
+					);
+				}
+				return Promise.resolve(
+					new Response(null, {
+						status: 201,
+						headers: { "x-obs-oid": "OBJ-1" },
+					}),
+				);
+			},
+			e2ee: {
+				encryptByKeyMaterial(raw: Buffer, km?: Buffer) {
+					return Promise.resolve({
+						keyMaterial: km?.toString("base64") ??
+							"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+						encryptedData: Buffer.alloc(raw.length + 32, 1),
+					});
+				},
+				encryptE2EEMessage() {
+					return Promise.resolve([Buffer.from([1])]);
+				},
+			},
+			talk: {
+				sendMessage(arg: unknown) {
+					sendCalls.push(arg);
+					return Promise.resolve({ id: "m-1" });
+				},
+			},
+		} as never);
+
+		const error = await assertRejects(
+			() =>
+				obs.uploadMediaByE2EE({
+					data: new Blob([new Uint8Array(64)], { type: "video/mp4" }),
+					oType: "video",
+					to: "u-recipient",
+					filename: "clip.mp4",
+					preview: new Blob([new Uint8Array(16)]),
+				}),
+			InternalError,
+		);
+		assertEquals(error.data.code, code);
+		assertEquals(error.data.status, 429);
+		assert(!error.message.includes(signedUrl));
+		assert(!JSON.stringify(error.data).includes(signedUrl));
+		assertEquals(sendNeverDispatched(error), true);
+		assertEquals(sendCalls.length, 0);
+	}
+});
+
+Deno.test("uploadMediaByE2EE — pre-sendMessage failures are neverDispatched while sendMessage errors stay uncertain", async () => {
+	for (
+		const stage of [
+			"main",
+			"preview",
+			"mismatch",
+			"hash",
+			"chunks",
+		] as const
+	) {
+		const { obs, fake } = makeObs();
+		let uploadIndex = 0;
+		obs.uploadObjectForService = ((opts: { obsPath: string }) => {
+			const idx = uploadIndex++;
+			if (
+				(stage === "main" && idx === 0) ||
+				(stage === "preview" && opts.obsPath.endsWith("__ud-preview")) ||
+				(stage === "hash" && opts.obsPath.endsWith("__ud-hash"))
+			) {
+				return Promise.reject(new InternalError("ObsError", `${stage} failed`));
+			}
+			return Promise.resolve({
+				objId: stage === "mismatch" && idx === 1 ? "OBJ-OTHER" : "OBJ-1",
+				objHash: "",
+				headers: new Headers(),
+			});
+		}) as never;
+		if (stage === "chunks") {
+			(
+				obs as unknown as {
+					client: { e2ee: { encryptE2EEMessage: () => Promise<never> } };
+				}
+			).client.e2ee.encryptE2EEMessage = () =>
+				Promise.reject(new Error("encrypt chunks failed"));
+		}
+
+		const error = await assertRejects(() =>
+			obs.uploadMediaByE2EE({
+				data: new Blob([new Uint8Array(64)], { type: "video/mp4" }),
+				oType: "video",
+				to: "u-recipient",
+				filename: "clip.mp4",
+				preview: new Blob([new Uint8Array(16)]),
+			})
+		);
+		assertEquals(sendNeverDispatched(error), true, stage);
+		assertEquals(fake.sendMessageCalls.length, 0, stage);
+	}
+
+	const uncertain = makeObs();
+	(
+		uncertain.obs as unknown as {
+			client: { talk: { sendMessage: () => Promise<never> } };
+		}
+	).client.talk.sendMessage = () =>
+		Promise.reject(new Error("talk network lost"));
+	const sendErr = await assertRejects(() =>
+		uncertain.obs.uploadMediaByE2EE({
+			data: new Blob([new Uint8Array(64)], { type: "video/mp4" }),
+			oType: "video",
+			to: "u-recipient",
+			filename: "clip.mp4",
+		})
+	);
+	assertEquals(sendNeverDispatched(sendErr), false);
+});
+
+Deno.test("uploadMediaByE2EE — strips caller MEDIA_CONTENT_INFO on video uploads", async () => {
+	const { obs, fake } = makeObs();
+	await obs.uploadMediaByE2EE({
+		data: new Blob([new Uint8Array(64)], { type: "video/mp4" }),
+		oType: "video",
+		to: "u-recipient",
+		filename: "clip.mp4",
+		contentMetadata: {
+			MEDIA_CONTENT_INFO: "stale",
+			CUSTOM_TAG: "keep",
+		},
+	});
+	const meta = sentMetadata(fake);
+	assertEquals(meta.MEDIA_CONTENT_INFO, undefined);
+	assertEquals(meta.CUSTOM_TAG, "keep");
+});
+
+Deno.test("uploadMediaByE2EE — rejects empty blobs before encrypting and marks neverDispatched", async () => {
+	for (const oType of ["video", "image"] as const) {
+		const { obs, fake } = makeObs();
+		const error = await assertRejects(
+			() =>
+				obs.uploadMediaByE2EE({
+					data: new Blob([]),
+					oType,
+					to: "u-recipient",
+					filename: oType === "video" ? "empty.mp4" : "empty.png",
+				}),
+			InternalError,
+			"No data to send.",
+		);
+		assertEquals(sendNeverDispatched(error), true, oType);
+		assertEquals(fake.e2eeCalls.length, 0, oType);
+		assertEquals(fake.records.length, 0, oType);
+		assertEquals(fake.sendMessageCalls.length, 0, oType);
+	}
 });

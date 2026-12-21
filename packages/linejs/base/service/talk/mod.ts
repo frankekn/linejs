@@ -225,7 +225,7 @@ export class TalkService implements BaseService {
 	}
 
 	#plainRoomGuard(to: string): (() => void) | undefined {
-		if (!to.startsWith("r") || !this.client.e2ee?.guardGroupSends) return;
+		if (!/^[cr]/.test(to) || !this.client.e2ee?.guardGroupSends) return;
 		return () => {
 			if (this.client.e2ee.sealingKnown(to)) {
 				throw markNeverDispatched(
@@ -279,7 +279,7 @@ export class TalkService implements BaseService {
 			// A previously plain room may have received its first sealed message
 			// while the sequence was being reserved. Never retry on this edge.
 			if (
-				!guard && !chunks && to.startsWith("r") &&
+				!guard && !chunks && /^[cr]/.test(to) &&
 				this.client.e2ee?.guardGroupSends &&
 				(await this.#requiresGroupKey(to) || this.client.e2ee.sealingKnown(to))
 			) {

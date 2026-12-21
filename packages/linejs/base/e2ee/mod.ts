@@ -229,6 +229,13 @@ export class E2EE {
 	readonly client: BaseClient;
 	/** Require a usable current key before sending to a group. */
 	public guardGroupSends = false;
+	/**
+	 * Groups an operator verified as never sealed (no local key, all-plain
+	 * history). Only these may send plain while guardGroupSends is on, and only
+	 * while LINE still answers NOT_FOUND for the group key and no sealing
+	 * evidence has been seen. Empty by default: every group stays strict.
+	 */
+	public plainGroups: ReadonlySet<string> = new Set<string>();
 	/** A notification carries no key material or message text. */
 	public onGroupKeyWarning?: (
 		chat: string,
@@ -286,15 +293,21 @@ export class E2EE {
 
 	/** Synchronous final check after the last await before dispatch. */
 	public sealingKnown(mid: string): boolean {
-		return this.guardGroupSends && (mid.startsWith("c") ||
-			(mid.startsWith("r") &&
-				(this.sealedRooms.has(mid) || this.groupStatus.has(mid))));
+		if (!this.guardGroupSends) return false;
+		if (mid.startsWith("c")) {
+			// A verified plain group stays plain only without sealing evidence.
+			return !this.plainGroups.has(mid) || this.sealedRooms.has(mid) ||
+				(this.groupStatus.get(mid)?.id ?? -1) >= 0;
+		}
+		return mid.startsWith("r") &&
+			(this.sealedRooms.has(mid) || this.groupStatus.has(mid));
 	}
 
 	/** Legacy rooms start plain only when there is no evidence of sealing. */
 	public async requiresGroupKey(mid: string): Promise<boolean> {
 		if (!this.guardGroupSends) return false;
 		if (this.sealingKnown(mid)) return true;
+		if (mid.startsWith("c")) return await this.plainGroupSealed(mid);
 		if (!mid.startsWith("r")) return false;
 		if (
 			(await this.readPeerRecord(mid))?.supported ||
@@ -305,6 +318,44 @@ export class E2EE {
 			this.sealedRooms.add(mid);
 		}
 		return this.sealingKnown(mid);
+	}
+
+	/**
+	 * A listed plain group is re-checked on every send: any local key or a key
+	 * on LINE makes it sealed for the rest of this client. Only NOT_FOUND keeps
+	 * it plain; any other answer ends the send. Never registers a key.
+	 */
+	private async plainGroupSealed(mid: string): Promise<boolean> {
+		if (
+			// LINE refusing a plain send persists this; it survives restarts.
+			(await this.readPeerRecord(mid))?.supported ||
+			await this.client.storage.hasKeyPrefix?.(`e2eeGroupKeys:${mid}:`) ||
+			await this.client.storage.get(`e2eeGroupKeys:${mid}`)
+		) {
+			this.sealedRooms.add(mid);
+			return true;
+		}
+		try {
+			const shared = await this.client.talk.getLastE2EEGroupSharedKey({
+				keyVersion: 2,
+				chatMid: mid,
+			});
+			if (!shared) {
+				throw new InternalError(
+					"E2EEGroupKey",
+					"LINE answered the group key request without a key",
+				);
+			}
+			this.sealedRooms.add(mid);
+			return true;
+		} catch (error) {
+			if (
+				!(error instanceof InternalError && error.data?.code === "NOT_FOUND")
+			) throw error;
+		}
+		// A key unwrapped while LINE answered still wins.
+		return this.sealingKnown(mid) ||
+			Boolean(await this.client.storage.get(`e2eeGroupKeys:${mid}`));
 	}
 
 	/** Check the actual generation used by this send, never a history cache hint. */
@@ -506,7 +557,7 @@ export class E2EE {
 		mid: string,
 		supported: boolean,
 	): Promise<void> {
-		if (supported && mid.startsWith("r")) this.sealedRooms.add(mid);
+		if (supported && /^[cr]/.test(mid)) this.sealedRooms.add(mid);
 		await this.writePeerRecord(mid, { supported });
 	}
 
@@ -658,6 +709,8 @@ export class E2EE {
 			// writes the record, then looks for a key. In any order one of
 			// the two sees the other, so a stale "no key" cannot stay. The
 			// write ignores the signal so a cancel cannot skip the look.
+			// A listed plain group never downgrades sealing evidence seen meanwhile.
+			if (this.plainGroups.has(to) && this.sealingKnown(to)) return "encrypt";
 			await this.rememberPeerE2EE(to, false);
 			if (await this.client.storage.get(`e2eeGroupKeys:${to}`)) {
 				await this.forgetPeerE2EE(to);
@@ -721,7 +774,7 @@ export class E2EE {
 				requestedKeyId = undefined;
 			}
 			// The envelope already establishes sealing, even on a cache hit.
-			if (requestedKeyId !== undefined && mid.startsWith("r")) {
+			if (requestedKeyId !== undefined && /^[cr]/.test(mid)) {
 				this.sealedRooms.add(mid);
 			}
 			const cached = await this.getCachedE2EEGroupKey(
@@ -772,7 +825,7 @@ export class E2EE {
 			}
 			signal?.throwIfAborted();
 			// Publish before unwrap or persistence can yield to a plain send.
-			if (e2eeGroupSharedKey && mid.startsWith("r")) this.sealedRooms.add(mid);
+			if (e2eeGroupSharedKey && /^[cr]/.test(mid)) this.sealedRooms.add(mid);
 			return await this.unwrapE2EEGroupSharedKey(
 				mid,
 				e2eeGroupSharedKey,
@@ -1443,13 +1496,26 @@ export class E2EE {
 
 	// Even a failed or delayed self-key lookup must not leave a room plain.
 	private noteEnvelope(message: Message): void {
-		if (message.to?.startsWith("r") && message.chunks?.length) {
+		if (/^[cr]/.test(message.to ?? "") && message.chunks?.length) {
 			this.sealedRooms.add(message.to);
 		}
 	}
 
+	// A listed plain group that shows a sealed envelope must stay strict after
+	// a restart too, even when its key cannot be unwrapped. Best effort: the
+	// in-memory latch above already holds for this client.
+	private async persistEnvelope(message: Message): Promise<void> {
+		const to = message.to;
+		if (
+			!to || !this.plainGroups.has(to) || !message.chunks?.length ||
+			(await this.readPeerRecord(to).catch(() => undefined))?.supported
+		) return;
+		await this.rememberPeerE2EE(to, true).catch(() => {});
+	}
+
 	public async decryptE2EEMessage(messageObj: Message): Promise<Message> {
 		this.noteEnvelope(messageObj);
+		await this.persistEnvelope(messageObj);
 		if (
 			(messageObj.contentType === "NONE" ||
 				messageObj.contentType === LINETypes.enums.ContentType.NONE) &&
@@ -1483,6 +1549,7 @@ export class E2EE {
 		isSelf = false,
 	): Promise<[string, Record<string, string>]> {
 		this.noteEnvelope(messageObj);
+		await this.persistEnvelope(messageObj);
 		const _from = messageObj.from;
 		const to = messageObj.to;
 		if (_from === this.client.profile?.mid) {
@@ -1573,6 +1640,7 @@ export class E2EE {
 		isSelf = false,
 	): Promise<Location | undefined> {
 		this.noteEnvelope(messageObj);
+		await this.persistEnvelope(messageObj);
 		const _from = messageObj.from;
 		if (_from === this.client.profile?.mid) {
 			isSelf = true;
@@ -1660,6 +1728,7 @@ export class E2EE {
 	): Promise<Record<string, unknown>> {
 		signal?.throwIfAborted();
 		this.noteEnvelope(messageObj);
+		await this.persistEnvelope(messageObj);
 		const _from = messageObj.from;
 		const to = messageObj.to;
 		if (_from === this.client.profile?.mid) {

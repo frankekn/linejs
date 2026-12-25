@@ -1057,13 +1057,14 @@ export class TalkService implements BaseService {
 	 *
 	 * @param options - The options for the reaction.
 	 * @param options.id - The id of the message to react to.
-	 * @param options.reaction - The reaction to send.
+	 * @param options.reaction - The reaction to send: a predefined one, or a
+	 * LINE emoji.
 	 * @param options.reqSeq - The request sequence number. Defaults to the
 	 * client's next talk sequence number.
 	 */
 	async react(options: {
 		id: bigint | number;
-		reaction: LINETypes.MessageReactionType;
+		reaction: LINETypes.MessageReactionType | LINETypes.PaidReactionType;
 		reqSeq?: number;
 	}): Promise<void> {
 		// Every other talk request carries the client's monotonic sequence
@@ -1075,9 +1076,9 @@ export class TalkService implements BaseService {
 				reactRequest: {
 					reqSeq,
 					messageId: options.id,
-					reactionType: {
-						predefinedReactionType: options.reaction,
-					},
+					reactionType: typeof options.reaction === "object"
+						? { paidReactionType: options.reaction }
+						: { predefinedReactionType: options.reaction },
 				},
 			}),
 			"react",

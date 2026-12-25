@@ -13582,8 +13582,19 @@ export interface Reaction {
 	reactionType: ReactionType;
 }
 
+/** Exactly one of the two is set. */
 export interface ReactionType {
-	predefinedReactionType: MessageReactionType;
+	predefinedReactionType?: MessageReactionType;
+	paidReactionType?: PaidReactionType;
+}
+
+/** A LINE emoji used as a reaction. */
+export interface PaidReactionType {
+	productId: string;
+	emojiId: string;
+	/** 1 is a still emoji, 2 an animated one. */
+	resourceType: number;
+	version: Int64;
 }
 
 export interface RecommendationDetail {

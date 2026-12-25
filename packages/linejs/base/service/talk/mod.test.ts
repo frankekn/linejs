@@ -213,6 +213,26 @@ Deno.test("react uses a caller-supplied sequence number", async () => {
 	});
 });
 
+Deno.test("react sends a LINE emoji in place of a predefined reaction", async () => {
+	const stub = makeStubClient(() => Promise.resolve({}));
+	await new TalkService(stub.client as never).react({
+		id: 42n,
+		reaction: {
+			productId: "670e0cce840a8236ddd4ee4c",
+			emojiId: "064",
+			resourceType: 1,
+			version: 3,
+		},
+	});
+	assertEquals(decodeReactRequest(stub.calls[0]!.value), {
+		1: {
+			1: 7,
+			2: 42,
+			3: { 2: { 1: "670e0cce840a8236ddd4ee4c", 2: "064", 3: 1, 4: 3 } },
+		},
+	});
+});
+
 for (const code of [undefined, null, 5]) {
 	Deno.test(`sendMessage preserves non-E2EE error code ${code}`, async () => {
 		const failure = new InternalError("RequestError", "original", { code });

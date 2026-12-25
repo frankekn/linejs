@@ -3,6 +3,7 @@ import type {
 	Location,
 	Message,
 	MessageReactionType,
+	PaidReactionType,
 } from "@frankekn/linejs-types";
 import type { Client } from "../../client.ts";
 
@@ -115,7 +116,7 @@ export class TalkMessage {
 	/**
 	 * Reacts to message.
 	 */
-	async react(type: MessageReactionType): Promise<void> {
+	async react(type: MessageReactionType | PaidReactionType): Promise<void> {
 		await this.#client.base.talk.react({
 			id: BigInt(this.raw.id),
 			reaction: type,
@@ -179,7 +180,8 @@ export class TalkMessage {
 		}
 		const stickerMetadata = this.raw
 			.contentMetadata as unknown as StickerMetadata;
-		if (stickerMetadata.STKOPT === "A") {
+		// "AS" is animated with a sound.
+		if (stickerMetadata.STKOPT?.includes("A")) {
 			return `https://stickershop.line-scdn.net/stickershop/v1/sticker/${stickerMetadata.STKID}/android/sticker_animation.png`;
 		} else {
 			return `https://stickershop.line-scdn.net/stickershop/v1/sticker/${stickerMetadata.STKID}/android/sticker.png`;

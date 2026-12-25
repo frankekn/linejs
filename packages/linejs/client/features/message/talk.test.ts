@@ -53,6 +53,23 @@ Deno.test("TalkMessage.isEdited — message box metadata (UPDATED_TIME only)", (
 	assertEquals(m.updatedTime, 1788432321630);
 });
 
+Deno.test("TalkMessage.getStickerURL — animated with and without a sound", () => {
+	const file = (STKOPT?: string) =>
+		message({
+			contentType: "STICKER",
+			contentMetadata: { STKID: "1", ...(STKOPT ? { STKOPT } : {}) },
+		}).getStickerURL().split("/").at(-1);
+	assertEquals(
+		[undefined, "S", "A", "AS"].map(file),
+		[
+			"sticker.png",
+			"sticker.png",
+			"sticker_animation.png",
+			"sticker_animation.png",
+		],
+	);
+});
+
 Deno.test("TalkMessage.updatedTime", () => {
 	assertEquals(message({ text: "hi" }).updatedTime, null);
 	assertEquals(message({ text: "hi", updatedTime: 0 }).updatedTime, null);

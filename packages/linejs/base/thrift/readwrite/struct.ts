@@ -1213,6 +1213,21 @@ export function ReactionType(
 ): NestedArray {
 	return typeof param === "undefined" ? [] : [
 		[8, 1, MessageReactionType(param.predefinedReactionType)],
+		[
+			12,
+			2,
+			param.paidReactionType && PaidReactionType(param.paidReactionType),
+		],
+	];
+}
+export function PaidReactionType(
+	param?: PartialDeep<LINETypes.PaidReactionType> | undefined,
+): NestedArray {
+	return typeof param === "undefined" ? [] : [
+		[11, 1, param.productId],
+		[11, 2, param.emojiId],
+		[8, 3, param.resourceType],
+		[10, 4, param.version],
 	];
 }
 export function Reaction(

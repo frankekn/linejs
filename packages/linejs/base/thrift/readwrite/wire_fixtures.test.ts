@@ -220,6 +220,19 @@ Deno.test("F12: rename_thrift over the real LINE def (struct + enum paths)", () 
 	if (wireJson(renamed) !== golden) throw new Error(wireJson(renamed));
 });
 
+Deno.test("F12a: a LINE emoji reaction is named down to its fields", () => {
+	const parser = new ThriftRenameParser();
+	parser.def = ThriftDef as typeof parser.def;
+	const renamed = parser.rename_thrift("Reaction", {
+		1: "u1",
+		2: 5,
+		3: { 2: { 1: "product", 2: "064", 3: 2, 4: 3 } },
+	});
+	const golden =
+		'{"fromUserMid":"u1","atMillis":5,"reactionType":{"paidReactionType":{"productId":"product","emojiId":"064","resourceType":2,"version":3}}}';
+	if (wireJson(renamed) !== golden) throw new Error(wireJson(renamed));
+});
+
 Deno.test("F12b: enum table rename maps fid to name", () => {
 	const enumParser = new ThriftRenameParser();
 	enumParser.def = {

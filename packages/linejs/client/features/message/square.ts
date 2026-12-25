@@ -380,16 +380,12 @@ export class SquareMessage {
 				"message have no contents",
 			);
 		}
-		if (this.raw.message.contentMetadata.DOWNLOAD_URL) {
-			if (preview) {
-				const r = await this.#client.base
-					.fetch(this.raw.message.contentMetadata.PREVIEW_URL, { signal });
-				return await r.blob();
-			} else {
-				const r_1 = await this.#client.base
-					.fetch(this.raw.message.contentMetadata.DOWNLOAD_URL, { signal });
-				return await r_1.blob();
-			}
+		const { DOWNLOAD_URL, PREVIEW_URL } = this.raw.message.contentMetadata;
+		if (DOWNLOAD_URL) {
+			return await this.#client.base.obs.downloadMediaUrl(
+				preview ? PREVIEW_URL : DOWNLOAD_URL,
+				signal,
+			);
 		}
 		return this.#client.base.obs.downloadMessageData({
 			messageId: this.raw.message.id,

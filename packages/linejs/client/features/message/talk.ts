@@ -377,16 +377,12 @@ export class TalkMessage {
 				"message have no contents",
 			);
 		}
-		if (this.raw.contentMetadata.DOWNLOAD_URL) {
-			if (preview) {
-				const r = await this.#client.base
-					.fetch(this.raw.contentMetadata.PREVIEW_URL, { signal });
-				return await r.blob();
-			} else {
-				const r = await this.#client.base
-					.fetch(this.raw.contentMetadata.DOWNLOAD_URL, { signal });
-				return await r.blob();
-			}
+		const { DOWNLOAD_URL, PREVIEW_URL } = this.raw.contentMetadata;
+		if (DOWNLOAD_URL) {
+			return await this.#client.base.obs.downloadMediaUrl(
+				preview ? PREVIEW_URL : DOWNLOAD_URL,
+				signal,
+			);
 		}
 		if (this.raw.chunks) {
 			const file = await this.#client.base.obs.downloadMediaByE2EE(

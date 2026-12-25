@@ -2884,6 +2884,22 @@ export class LineObs {
 	}
 
 	/**
+	 * @description Downloads media from a URL that a message carries. An error
+	 * page is refused, not returned as the media.
+	 */
+	public async downloadMediaUrl(
+		url: string,
+		signal?: AbortSignal,
+	): Promise<Blob> {
+		const response = await this.client.fetch(url, { signal });
+		return await (await this.#ensureOk(
+			response,
+			"Media URL download failed",
+			signal,
+		)).blob();
+	}
+
+	/**
 	 * Gets a message image URI by appending the given message ID to the prefixSticker
 	 * @param {string} [messageId] - The message ID to use in the URLSticker
 	 * @param {boolean} [isPreview=false] - Whether to append '/preview' to the URL.

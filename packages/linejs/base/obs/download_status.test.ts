@@ -1,5 +1,7 @@
 import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import { Buffer } from "node:buffer";
+import { SquareMessage } from "../../client/features/message/square.ts";
+import { TalkMessage } from "../../client/features/message/talk.ts";
 import { InternalError } from "../core/mod.ts";
 import { LineObs, readRestrictionCode } from "./mod.ts";
 
@@ -55,6 +57,39 @@ Deno.test("downloadObjectForService — a 404 is an ObsError, not a blob", async
 	assertEquals(error.message, "Object download failed: HTTP 404");
 	assertEquals(error.data.status, 404);
 	assertEquals(urls.length, 1);
+});
+
+Deno.test("getData — an error page behind a media URL is refused", async () => {
+	const contentMetadata = {
+		DOWNLOAD_URL: "https://media.example/original",
+		PREVIEW_URL: "https://media.example/preview",
+	};
+	const raw = { id: "1", contentType: "IMAGE", contentMetadata };
+	for (const preview of [false, true]) {
+		for (const square of [false, true]) {
+			const { client, urls } = stubClient([
+				new Response("<html>404 Not Found</html>", { status: 404 }),
+				new Response("picture"),
+			]);
+			const base = { ...client, obs: new LineObs(client as never) };
+			const message = square
+				? new SquareMessage(
+					{ client: { base }, raw: { message: raw } } as never,
+				)
+				: new TalkMessage({ client: { base }, raw } as never);
+
+			const error = await assertRejects(
+				() => message.getData(preview),
+				InternalError,
+			);
+			assertEquals(error.data.status, 404);
+			assertEquals(await (await message.getData(preview)).text(), "picture");
+			const url = preview
+				? contentMetadata.PREVIEW_URL
+				: contentMetadata.DOWNLOAD_URL;
+			assertEquals(urls, [url, url]);
+		}
+	}
 });
 
 // An object past LINE's retention window (contentMetadata.FILE_EXPIRE_TIMESTAMP)
